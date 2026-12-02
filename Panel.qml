@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import Quickshell
 import qs.Commons
+import qs.Commons as Theme
 import qs.Ui
 
 import "Api.js" as Api
@@ -15,7 +16,6 @@ Item {
   property bool opened: false
   property bool closingFromHost: false
   property bool escapeCloseArmed: false
-  property real volumeBeforeMute: 0.5
   property double lastVolumeAdjustAt: 0
   property string currentTab: "home"
   property bool openedForLogin: false
@@ -97,15 +97,15 @@ Item {
   readonly property string pluginId: manifest && manifest.id
     ? String(manifest.id) : "quickshell.spotify"
   readonly property string lyricsRequestKey: "spotify-panel-lyrics"
-  readonly property color foreground: Color.foreground
-  readonly property color background: Color.background
-  readonly property color accent: Color.accent
-  readonly property color muted: Color.muted
+  readonly property color foreground: Theme.Color.foreground
+  readonly property color background: Theme.Color.background
+  readonly property color accent: Theme.Color.accent
+  readonly property color muted: Theme.Color.muted
   // In-panel popups have no blur behind them, so a translucent theme popup
   // colour is floored to stay readable over the list beneath.
   readonly property color popupBackground: Api.opaqueSurface(
-    Color.popups.background, 0.96)
-  readonly property var popupBorderSpec: Border.flat(Color.popups.border,
+    Theme.Color.popups.background, 0.96)
+  readonly property var popupBorderSpec: Border.flat(Theme.Color.popups.border,
     Math.max(1, Style.normalBorderWidth))
   readonly property int popupScrollbarGutter: Style.space(14)
   readonly property string fontFamily: Style.font.family
@@ -186,7 +186,7 @@ Item {
   readonly property var panelBar: QtObject {
     readonly property color foreground: root.foreground
     readonly property color background: root.background
-    readonly property color urgent: Color.urgent
+    readonly property color urgent: Theme.Color.urgent
     readonly property string fontFamily: root.fontFamily
     readonly property string position: "top"
     readonly property bool vertical: false
@@ -304,7 +304,7 @@ Item {
       return "Set up playback"
     if (accountConnected) return "Finish playback setup"
     if (!service.daemon.playbackReady) return "Set up and continue"
-    return "Continue with Spotify"
+    return "Log in with Spotify"
   }
 
   function connectionHeadline() {
@@ -313,7 +313,7 @@ Item {
     if (fullyConnected) return "You're connected"
     if (accountConnected) return "Account connected"
     if (!service.daemon.playbackReady) return "One quick setup, then Spotify"
-    return "Continue with Spotify"
+    return "Log in with Spotify"
   }
 
   function connectionErrorText() {
@@ -334,7 +334,7 @@ Item {
 
   function openMediaContext(item, sceneX, sceneY, sourceItems, contextUri, index,
       playbackContextUri) {
-    if (!item) return
+    if (!item || item.kind === "unavailable") return
     contextItem = item
     contextSourceItems = Array.isArray(sourceItems) ? sourceItems : []
     contextSourceUri = String(contextUri || "")
@@ -464,9 +464,9 @@ Item {
     var state = service.sessionState || ({})
     service.restoreLastRadioPlaylist(state.lastRadioPlaylist)
     searchText = String(state.searchText || service.searchQuery || "")
-    searchType = Api.SEARCH_TYPES.indexOf(String(state.searchType || "")) >= 0
+    searchType = ["track", "artist", "album", "playlist", "show", "episode"].indexOf(String(state.searchType || "")) >= 0
       ? String(state.searchType) : "track"
-    libraryType = ["tracks", "albums", "artists", "shows", "episodes", "audiobooks"]
+    libraryType = ["tracks", "albums", "artists", "shows", "episodes"]
       .indexOf(String(state.libraryType || "")) >= 0 ? String(state.libraryType) : "tracks"
     homeType = ["recent", "tracks", "artists"].indexOf(String(state.homeType || "")) >= 0
       ? String(state.homeType) : "recent"
@@ -637,7 +637,7 @@ Item {
     if (!service || !service.selectedPlaylist) return
     var collection = pageCollection()
     if (collection && collection.playbackUsesVisibleOrder) {
-      var items = Api.arrayValues(collection.visibleItems)
+      var items = collection.visibleItems.filter(function(row) { return !!row.uri })
       if (!items.length) {
         service.fail("No visible playlist items to play")
         return
@@ -1012,13 +1012,14 @@ Item {
       actions.push("home-recent", "home-tracks", "home-artists")
     if (currentTab === "library")
       actions.push("library-tracks", "library-albums", "library-artists",
-        "library-shows", "library-episodes", "library-audiobooks")
+        "library-shows", "library-episodes")
     if (currentTab === "playlists" && service && service.selectedPlaylist)
       actions.push("playlist-play", "playlist-more")
     if (showingUniversalSearch) {
       if (service && service.searchError) actions.push("retry-search")
       for (var s = 0; s < Api.SEARCH_TYPES.length; s++)
-        actions.push("search-" + Api.SEARCH_TYPES[s])
+        if (Api.SEARCH_TYPES[s] !== "audiobook")
+          actions.push("search-" + Api.SEARCH_TYPES[s])
     }
     var artistCatalog = currentTab === "detail" && service && service.detailItem
       && service.detailItem.type === "artist" && !artistScopedSearchActive
@@ -1827,9 +1828,7 @@ Item {
 
   function setPanelVolume(value, live) {
     if (!service || !service.volumeSupported) return
-    var next = Api.nextVolume(value, 0)
-    if (Api.shouldRememberVolume(next)) volumeBeforeMute = next
-    service.setVolume(next, live === true)
+    service.setVolume(Api.nextVolume(value, 0), live === true)
   }
 
   function adjustVolume(delta) {
@@ -1841,12 +1840,7 @@ Item {
   }
 
   function toggleMute() {
-    if (!service || !service.volumeSupported) return
-    var current = Api.nextVolume(service.volume, 0)
-    if (Api.shouldRememberVolume(current)) {
-      volumeBeforeMute = current
-      service.setVolume(0)
-    } else service.setVolume(Api.unmuteVolume(volumeBeforeMute))
+    if (service) service.toggleMute()
   }
 
   function toggleShortcutHelp() {
@@ -2029,7 +2023,7 @@ Item {
   }
 
   // Track the combined service state directly. During the first login, the
-  // Web API token and spotifyd credential finish in separate event turns;
+  // Account restoration and playback readiness finish in separate event turns;
   // listening only to those nested objects can miss the final combined edge
   // while the panel loader is being remapped by the browser.
   onShortcutHintsEnabledChanged: if (!shortcutHintsEnabled) clearShortcutMode()
@@ -2093,10 +2087,10 @@ Item {
     if (currentTab === "login") return "Connect your Spotify account to get started"
     if (showingUniversalSearch) return activeSearchScope.available
       ? "Searching everywhere — enable the area checkmark to narrow the results"
-      : "Songs, artists, albums, playlists, podcasts and audiobooks"
+      : "Songs, artists, albums, playlists and podcasts"
     if (currentTab === "home") return "Recently played and your personal favorites"
     if (currentTab === "discover") return "Personal mixes and fresh music from Spotify"
-    if (currentTab === "library") return "Songs, albums, artists, podcasts and audiobooks"
+    if (currentTab === "library") return "Songs, albums, artists and podcasts"
     if (currentTab === "playlists") return "Your Spotify playlists"
     if (currentTab === "queue") return "What plays next"
     if (currentTab === "devices") return "Speakers and players"
@@ -2107,7 +2101,7 @@ Item {
       return service && service.detailItem
         ? Api.spotifyTypeLabel(service.detailItem.type) : "Spotify item"
     }
-    return "Songs, artists, albums, playlists, podcasts and audiobooks"
+    return "Songs, artists, albums, playlists and podcasts"
   }
 
   function sidebarPlaylistName(item) {
@@ -2697,9 +2691,8 @@ Item {
         text: "Remove from playlist"
         iconText: "󰅖"
         onClicked: {
-          var position = root.playlistPosition(root.contextItem)
           mediaContextMenu.close()
-          root.service.removePlaylistItem(root.contextItem, position, root.contextPlaylist)
+          root.service.removePlaylistItem(root.contextItem, root.contextPlaylist)
         }
       }
 
@@ -3848,10 +3841,10 @@ Item {
                 id: closeButton
                 anchors.verticalCenter: parent.verticalCenter
                 iconText: "󰅖"
-                foreground: root.escapeCloseArmed ? Color.urgent : root.foreground
+                foreground: root.escapeCloseArmed ? Theme.Color.urgent : root.foreground
                 bordered: root.escapeCloseArmed
                 borderSpec: root.escapeCloseArmed
-                  ? Border.flat(Color.urgent, Math.max(1, Style.normalBorderWidth))
+                  ? Border.flat(Theme.Color.urgent, Math.max(1, Style.normalBorderWidth))
                   : closeButton._borderSpec
                 tooltipText: root.escapeCloseArmed
                   ? "Press Esc again to close"
@@ -3874,10 +3867,10 @@ Item {
               height: implicitHeight
               visible: root.service && (root.service.lastError !== "" || root.service.statusMessage !== "")
               color: root.service && root.service.lastError !== ""
-                ? Style.selectedFillFor(root.foreground, Color.urgent)
+                ? Style.selectedFillFor(root.foreground, Theme.Color.urgent)
                 : Style.normalFillFor(root.foreground, root.accent)
               borderSpec: Border.controlSpec("normal", root.foreground,
-                root.service && root.service.lastError !== "" ? Color.urgent : root.accent)
+                root.service && root.service.lastError !== "" ? Theme.Color.urgent : root.accent)
               radius: Style.cornerRadius
 
               Text {
@@ -4130,8 +4123,8 @@ Item {
                       iconText: root.service && root.service.currentTrackSaved
                         ? "󰋑" : "󰋕"
                       iconSize: Style.font.body
-                      foreground: Color.urgent
-                      accent: Color.urgent
+                      foreground: Theme.Color.urgent
+                      accent: Theme.Color.urgent
                       enabled: root.service && root.service.currentTrackSaveAvailable
                       horizontalPadding: Style.space(4)
                       verticalPadding: Style.space(2)
@@ -4503,7 +4496,7 @@ Item {
                   step: 0.05
                   sourceValue: root.service ? root.service.volume : 0
                   sourcePending: root.service && root.service.volumePending
-                  contextKey: root.service ? root.service.playbackDeviceName : ""
+                  contextKey: root.service ? root.service.volumeDeviceKey : ""
                   liveCommit: true
                   onCommitted: function(value, live) {
                     root.setPanelVolume(value, live)
@@ -4619,7 +4612,7 @@ Item {
           emptyMessage: root.service && root.service.homeLoading
             ? "Loading your listening history…"
             : (root.homeFilter.trim() ? "No matches in " + root.activeSearchScope.label + "."
-              : "No listening history is available yet.")
+              : (root.service ? root.service.homeUnavailableReason : "No listening history is available yet."))
           onActivated: function(item, items, uri) {
             root.activateMedia(item, items, uri)
           }
@@ -4857,8 +4850,8 @@ Item {
                   ? "Saved" : "Save"
                 iconText: root.service && root.service.isSaved(root.service.detailItem)
                   ? "󰓎" : "󰋑"
-                foreground: Color.urgent
-                accent: Color.urgent
+                foreground: Theme.Color.urgent
+                accent: Theme.Color.urgent
                 focusable: false
                 hasCursor: root.cursorOn("page", "detail-save")
                 enabled: root.service && root.service.detailItem
@@ -5336,8 +5329,7 @@ Item {
               { type: "album", label: "Albums" },
               { type: "playlist", label: "Playlists" },
               { type: "show", label: "Podcasts" },
-              { type: "episode", label: "Episodes" },
-              { type: "audiobook", label: "Books" }
+              { type: "episode", label: "Episodes" }
             ]
 
             Button {
@@ -5371,7 +5363,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             text: root.searchCooldownSeconds > 0 && root.service
               ? root.service.searchProgressText(root.searchClock) : searchRoot.errorText
-            color: Color.urgent
+            color: Theme.Color.urgent
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
             wrapMode: Text.WordWrap
@@ -5439,7 +5431,7 @@ Item {
           Text {
             width: parent.width
             visible: !root.service || root.service.searchHistory.length === 0
-            text: "Type a title, artist, album, playlist, podcast, episode, or audiobook."
+            text: "Type a title, artist, album, playlist, podcast, or episode."
             color: root.muted
             font.family: root.fontFamily
             font.pixelSize: Style.font.bodySmall
@@ -5508,8 +5500,7 @@ Item {
               { type: "albums", label: "Albums", icon: "󰀥" },
               { type: "artists", label: "Artists", icon: "󰠃" },
               { type: "shows", label: "Podcasts", icon: "󰦔" },
-              { type: "episodes", label: "Episodes", icon: "󰐾" },
-              { type: "audiobooks", label: "Books", icon: "󰂺" }
+              { type: "episodes", label: "Episodes", icon: "󰐾" }
             ]
             Button {
               required property var modelData
@@ -5646,11 +5637,11 @@ Item {
               foreground: root.foreground
               selected: true
               enabled: !playlistItemsCollection.playbackUsesVisibleOrder
-                || playlistItemsCollection.visibleItems.length > 0
+                || playlistItemsCollection.visibleItems.some(row => !!row.uri)
               hasCursor: root.cursorOn("page", "playlist-play")
               tooltipText: playlistItemsCollection.playbackUsesVisibleOrder
                 ? Api.visibleOrderPlaybackMessage(
-                  playlistItemsCollection.visibleItems.length)
+                  playlistItemsCollection.visibleItems.filter(row => !!row.uri).length)
                 : "Play this playlist in its original order"
               onClicked: root.playSelectedPlaylist()
               onHovered: function(on) {
@@ -6246,6 +6237,24 @@ Item {
                 }
               }
 
+              Text {
+                width: parent.width
+                visible: root.service && root.service.auth.pairingCode !== ""
+                text: root.service ? "Spotify pairing code: " + root.service.auth.pairingCode : ""
+                textFormat: Text.PlainText
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.bold: true
+                wrapMode: Text.WordWrap
+              }
+              Button {
+                visible: root.service && root.service.auth.loginUrl !== ""
+                text: "Open Spotify sign-in"
+                foreground: root.foreground
+                onClicked: if (root.service) root.service.auth.openLoginPage()
+              }
+
               Row {
                 width: parent.width
                 spacing: Style.space(7)
@@ -6259,7 +6268,9 @@ Item {
                   foreground: root.foreground
                   selected: root.fullyConnected
                   enabled: root.service && !root.fullyConnected && !root.service.loginBusy
-                  onClicked: if (root.service) root.service.login()
+                  onClicked: {
+                    if (root.service) root.service.login()
+                  }
                 }
 
                 Button {
@@ -6288,7 +6299,7 @@ Item {
               Text {
                 width: parent.width
                 text: root.connectionErrorText()
-                color: Color.urgent
+                color: Theme.Color.urgent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.bodySmall
                 wrapMode: Text.WordWrap
@@ -6367,9 +6378,9 @@ Item {
                   : (root.service.loginBusy ? root.service.loginProgress + "…"
                   : (root.fullyConnected ? "Connected and ready to play"
                   : (root.service.auth.loggedIn
-                    ? "Spotify is connected · playback needs approval"
+                    ? "Spotify is connected · preparing playback"
                     : (root.service.daemon.credentialsAvailable
-                      ? "Playback is ready · Spotify needs approval"
+                      ? "Restoring your Spotify session"
                       : "Not connected"))))
                 color: root.fullyConnected ? root.accent : root.foreground
                 font.family: root.fontFamily
@@ -6388,7 +6399,9 @@ Item {
                 selected: root.fullyConnected
                 visible: !root.fullyConnected
                 enabled: root.service && !root.service.loginBusy
-                onClicked: if (root.service) root.service.login()
+                onClicked: {
+                    if (root.service) root.service.login()
+                  }
               }
               Button {
                 text: "Cancel"
@@ -6420,7 +6433,7 @@ Item {
             Text {
               width: parent.width
               text: root.connectionErrorText()
-              color: Color.urgent
+              color: Theme.Color.urgent
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
               wrapMode: Text.WordWrap
@@ -6556,43 +6569,6 @@ Item {
                   onTextEdited: root.draftIdleMinutes = text
                   onEditingFinished: root.persistDraftSettings()
                 }
-              }
-            }
-
-            Column {
-              width: parent.width
-              spacing: Style.space(6)
-              Text {
-                text: "PERSONAL SPOTIFY APP · OPTIONAL"
-                color: root.muted
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-              TextField {
-                width: parent.width
-                foreground: root.foreground
-                placeholderText: "Leave empty to use the shared app"
-                text: root.draftClientId
-                onTextEdited: root.draftClientId = text
-              }
-              Text {
-                width: parent.width
-                text: root.draftClientId.trim() && !/^[0-9a-f]{32}$/i.test(root.draftClientId.trim())
-                  ? "Enter a client ID with exactly 32 hexadecimal characters."
-                  : "Uses your developer app's quota. Changing this clears the current session and requires authorization for the selected app."
-                color: root.muted
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                wrapMode: Text.WordWrap
-              }
-              Button {
-                text: "Apply app"
-                foreground: root.foreground
-                enabled: root.service && (root.draftClientId.trim() === ""
-                  || /^[0-9a-f]{32}$/i.test(root.draftClientId.trim()))
-                  && root.draftClientId.trim().toLowerCase() !== String(root.service.settings.clientId || "")
-                onClicked: root.service.persistSettings({ clientId: root.draftClientId.trim() })
               }
             }
 

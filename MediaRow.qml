@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Theme
 import qs.Ui
 
 import "Api.js" as Api
@@ -8,10 +9,11 @@ BorderSurface {
   id: root
 
   required property var itemData
-  property color foreground: Color.foreground
-  property color accent: Color.accent
-  property color muted: Color.muted
+  property color foreground: Theme.Color.foreground
+  property color accent: Theme.Color.accent
+  property color muted: Theme.Color.muted
   property string fontFamily: Style.font.family
+  enabled: !!itemData && itemData.kind !== "unavailable"
   property bool selected: false
   property bool showPlay: true
   property bool showQueue: false
@@ -34,23 +36,37 @@ BorderSurface {
     && ["track", "episode"].indexOf(itemData.type) >= 0
   readonly property bool queueActionVisible: showQueue && itemData
     && ["track", "episode"].indexOf(itemData.type) >= 0
-  readonly property bool playActionVisible: showPlay && itemData
+  readonly property bool playActionVisible: enabled && showPlay && itemData
     && ["show", "audiobook"].indexOf(itemData.type) < 0
   readonly property int fullActionCount: (durationActionVisible ? 1 : 0)
     + (saveActionVisible ? 1 : 0) + (playlistActionVisible ? 1 : 0)
     + (queueActionVisible ? 1 : 0) + (playActionVisible ? 1 : 0)
   readonly property real fullActionWidth:
     (durationActionVisible ? durationLabel.implicitWidth : 0)
-    + (saveActionVisible ? saveButton.implicitWidth : 0)
-    + (playlistActionVisible ? playlistButton.implicitWidth : 0)
-    + (queueActionVisible ? queueButton.implicitWidth : 0)
-    + (playActionVisible ? playButton.implicitWidth : 0)
+    + (saveActionVisible ? naturalActionWidth(saveButton, saveMetrics) : 0)
+    + (playlistActionVisible ? naturalActionWidth(playlistButton, playlistMetrics) : 0)
+    + (queueActionVisible ? naturalActionWidth(queueButton, queueMetrics) : 0)
+    + (playActionVisible ? naturalActionWidth(playButton, playMetrics) : 0)
     + Math.max(0, fullActionCount - 1) * Style.space(2)
   readonly property real titleWidthWithFullActions: Math.max(0,
     contentRow.width - artworkSurface.width - fullActionWidth
       - contentRow.spacing * (artworkSurface.visible ? 2 : 1))
   readonly property bool compactActions: Api.mediaRowShouldCompact(
     titleMetrics.advanceWidth, titleWidthWithFullActions, fullActionCount)
+
+  // Button's natural width includes effective child visibility. Measuring a
+  // hidden button would shrink the full width and toggle compact mode forever.
+  function naturalActionWidth(button, metrics) {
+    var hover = Border.controlSpec("hover-cursor", button.foreground, button.accent)
+    var selected = Border.controlSpec("selected", button.foreground, button.accent)
+    return metrics.advanceWidth + button.horizontalPadding * 2
+      + Math.max(Border.left(hover), Border.left(selected))
+      + Math.max(Border.right(hover), Border.right(selected))
+  }
+  TextMetrics { id: saveMetrics; text: saveButton.iconText; font.family: saveButton.fontFamily; font.pixelSize: saveButton.iconSize }
+  TextMetrics { id: playlistMetrics; text: playlistButton.iconText; font.family: playlistButton.fontFamily; font.pixelSize: playlistButton.iconSize }
+  TextMetrics { id: queueMetrics; text: queueButton.iconText; font.family: queueButton.fontFamily; font.pixelSize: queueButton.iconSize }
+  TextMetrics { id: playMetrics; text: playButton.iconText; font.family: playButton.fontFamily; font.pixelSize: playButton.iconSize }
 
   signal activated(var item)
   signal openRequested(var item)
@@ -66,11 +82,12 @@ BorderSurface {
   signal reorderDragCanceled()
 
   function triggerPrimary() {
+    if (!enabled) return
     if (browseOnActivate) openRequested(itemData)
     else activated(itemData)
   }
 
-  function triggerPlay() { activated(itemData) }
+  function triggerPlay() { if (enabled) activated(itemData) }
 
   onItemDataChanged: actionsExpanded = false
   onCompactActionsChanged: if (!compactActions) actionsExpanded = false
@@ -87,7 +104,7 @@ BorderSurface {
   borderSpec: selected || reorderDragging
     ? Border.controlSpec("selected", foreground, accent)
     : Border.none()
-  opacity: reorderDragging ? 0.55 : 1
+  opacity: !enabled || reorderDragging ? 0.55 : 1
   clip: true
 
   HoverHandler { id: hoverHandler }
@@ -267,8 +284,8 @@ BorderSurface {
         objectName: "media-row-save"
         visible: root.saveActionVisible
         iconText: "󰋑"
-        foreground: Color.urgent
-        accent: Color.urgent
+        foreground: Theme.Color.urgent
+        accent: Theme.Color.urgent
         tooltipText: "Save to library"
         horizontalPadding: Style.space(7)
         onClicked: root.saveRequested(root.itemData)

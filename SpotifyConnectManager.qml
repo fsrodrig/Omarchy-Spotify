@@ -29,9 +29,11 @@ Item {
   property string controlResult: ""
   property string lastError: ""
 
-  // control() silently drops commands while a helper process is in flight.
-  // Callers that repeat a command, such as a volume drag, check this so they can
-  // retry instead of losing the value they sent last.
+  property var queuedControls: []
+  property int controlGeneration: 0
+  property int runningControlGeneration: 0
+  property double discoveryStartedAt: 0
+  // Absolute controls coalesce; relative transport commands retain order.
   readonly property bool controlBusy: controlling || controlCommand.running
     || activating
 
@@ -48,6 +50,7 @@ Item {
 
   function refresh() {
     if (loading || discoveryCommand.running || !pluginDir) return
+    discoveryStartedAt = Date.now()
     loading = true
     lastError = ""
     discoveryResult = ""
@@ -55,32 +58,51 @@ Item {
     discoveryCommand.running = true
   }
 
-  function activate(deviceId, accessToken) {
+  function activate(deviceId, credentials) {
     var requested = String(deviceId || "")
-    var token = String(accessToken || "").trim()
+    var token = String(credentials.token || "").trim()
+    var username = String(credentials.username || "")
     if (activating || activationCommand.running || !pluginDir
         || !validDeviceId(requested)) return
-    if (token.length > 4096 || /\s/.test(token)) return
+    if (!token || token.length > 4096 || /\s/.test(token)
+        || !username || username.length > 256 || /[\r\n]/.test(username)) return
     activating = true
     activatingDeviceId = requested
-    // Both values cross the process boundary only through stdin. In
-    // particular, never expose the short-lived streaming token in argv.
-    activationInput = requested + "\n" + token
+    // Passing the bearer over stdin keeps it out of the process command line.
+    activationInput = requested + "\n" + token + "\n" + username
     activationResult = ""
     lastError = ""
     activationCommand.command = [pluginDir + "/scripts/spotify-connect-device.py", "activate"]
     activationCommand.running = true
   }
 
+  function cancelActivation() {
+    activatingDeviceId = ""
+    activationInput = ""
+    activationCommand.running = false
+  }
+
   function control(deviceId, action, value) {
     var requested = String(deviceId || "")
     var command = String(action || "").trim().toLowerCase()
     var argument = String(value === undefined ? "" : value).trim()
-    if (controlling || controlCommand.running || activating
-        || !pluginDir || !validDeviceId(requested)
+    if (!pluginDir || !validDeviceId(requested)
         || ["play", "pause", "next", "previous", "seek", "volume", "mode"]
           .indexOf(command) < 0
-        || argument.length > 128 || /[\r\n]/.test(argument)) return
+        || argument.length > 128 || /[\r\n]/.test(argument)) return false
+    if (controlBusy) {
+      var queue = queuedControls.slice()
+      if (["volume", "seek", "mode"].indexOf(command) >= 0)
+        queue = queue.filter(function(item) { return item.device !== requested || item.action !== command })
+      if (queue.length >= 32) {
+        controlFailed(requested, "Too many pending speaker commands. Try again.")
+        return false
+      }
+      queue.push({device: requested, action: command, value: argument})
+      queuedControls = queue
+      return true
+    }
+    runningControlGeneration = controlGeneration
     controlling = true
     controllingDeviceId = requested
     controlAction = command
@@ -90,7 +112,25 @@ Item {
     lastError = ""
     controlCommand.command = [pluginDir + "/scripts/spotify-connect-device.py", "control"]
     controlCommand.running = true
+    return true
   }
+
+  function drainControls() {
+    if (controlBusy || !queuedControls.length) return
+    var queue = queuedControls.slice()
+    var next = queue.shift()
+    queuedControls = queue
+    control(next.device, next.action, next.value)
+  }
+
+  function discardQueuedControls() { queuedControls = []; controlGeneration++ }
+
+  Timer {
+    id: drainTimer
+    interval: 0
+    onTriggered: root.drainControls()
+  }
+  onControlBusyChanged: if (!controlBusy) drainTimer.restart()
 
   function rememberVolume(deviceId, value) {
     var requested = String(deviceId || "")
@@ -106,6 +146,7 @@ Item {
       }
       var updated = Api.shallowCopy(item)
       updated.volumePercent = volume
+      updated.volumeObservedAt = Date.now()
       changed = true
       next.push(updated)
     }
@@ -134,6 +175,7 @@ Item {
         activationRequired: true,
         activeUser: item.activeUser === true,
         volumePercent: Api.normalizeVolumePercent(item.volumePercent),
+        volumeObservedAt: discoveryStartedAt,
         tokenType: Api.spotifyConnectTokenType(item.tokenType)
       })
     }
@@ -180,6 +222,7 @@ Item {
       root.activatingDeviceId = ""
       root.activationInput = ""
       root.activationResult = ""
+      if (!requested) return
       if (exitCode === 0) {
         root.lastError = ""
         root.activated(requested)
@@ -212,6 +255,7 @@ Item {
       root.controlValue = ""
       root.controlInput = ""
       root.controlResult = ""
+      if (root.runningControlGeneration !== root.controlGeneration) return
       if (exitCode === 0) {
         root.lastError = ""
         root.controlled(requested, action, value)

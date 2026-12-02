@@ -387,8 +387,7 @@ function remotePlaybackPollShouldRun(loggedIn, loading, uiVisible, useRemote,
 }
 
 function remotePlaybackPollInterval(uiVisible, useRemote, hasLocal) {
-  return uiVisible === true && (useRemote === true || hasLocal !== true)
-    ? 5000 : 15000
+  return 15000
 }
 
 function normalizedShortcutPlayer(value) {
@@ -567,7 +566,7 @@ function shouldRememberVolume(value) {
 }
 
 function unmuteVolume(previous) {
-  return Math.max(UNMUTE_FLOOR, Number(previous) || 0)
+  return shouldRememberVolume(previous) ? clampUnit(previous) : UNMUTE_FLOOR
 }
 
 function seekPosition(position, delta, length) {
@@ -1777,9 +1776,22 @@ function normalizedArtists(artists, imageWidth) {
   return rows
 }
 
+function normalizePlaylistEntry(value, position, snapshot) {
+  var row = normalizeTrack(value, 96)
+  if (!row || !row.uri)
+    row = { kind: "unavailable", type: "unavailable", name: "Unavailable track", uri: "" }
+  row.playlistPosition = position
+  row.playlistSnapshot = String(snapshot || "")
+  return row
+}
+
 function normalizeTrack(value, imageWidth, parentContext) {
-  var source = value || {}
-  var item = source.item || source.track || source.episode || source.chapter || source
+  if (!value || typeof value !== "object") return null
+  var source = value
+  var item = source.item || source.track || source.episode || source.chapter
+  if (!item && ("item" in source || "track" in source || "episode" in source || "chapter" in source))
+    return null
+  item = item || source
   if (!item || typeof item !== "object") return null
   var album = item.album || {}
   var type = String(item.type || "track")
@@ -2190,7 +2202,7 @@ function playbackBody(item, sourceItems, contextUri) {
   // A lone URI creates a one-track Spotify playback context. That makes Next
   // reach the end immediately, so carry the visible list into playback. Start
   // at the clicked row and wrap once; Spotify accepts at most 100 URIs.
-  var values = Array.isArray(sourceItems) ? sourceItems : []
+  var values = arrayValues(sourceItems)
   var start = -1
   // Prefer the exact row object so a playlist containing the same track more
   // than once starts from the occurrence the user actually selected.

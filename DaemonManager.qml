@@ -43,6 +43,7 @@ Item {
   property bool startAfterConfiguration: false
   property string configurationInput: ""
   property bool authAfterStop: false
+  property var stopCallback: null
   property string lastError: ""
   property bool terminalFailure: false
   property bool explicitStart: false
@@ -163,10 +164,14 @@ Item {
     configWriter.running = true
   }
 
-  function stop() {
-    if (busy && !authenticationBusy) return
+  function stop(callback) {
+    if (busy) {
+      if (typeof callback === "function") callback(false)
+      return
+    }
     lastError = ""
     busy = true
+    stopCallback = typeof callback === "function" ? callback : null
     stopCommand.running = true
   }
 
@@ -309,6 +314,7 @@ Item {
       root.setupBusy = false
       if (exitCode === 0) {
         root.lastError = ""
+        root.usingFallbackRuntime = false
         root.binaryAvailable = true
         root.binaryChecked = true
         root.unitAvailable = true
@@ -319,7 +325,9 @@ Item {
         return
       }
       root.checkRequirements()
-      root.lastError = exitCode === 20
+      root.lastError = exitCode === 30
+        ? "Spotify sign-in support could not be installed. Check your connection and try again."
+        : exitCode === 20
         ? "Omarchy could not open the system authorization prompt"
         : (exitCode === 21
           ? "Playback setup was cancelled or could not install the required package"
@@ -401,14 +409,24 @@ Item {
     stdout: StdioCollector { waitForEnd: true }
     stderr: StdioCollector { waitForEnd: true }
     onExited: function(exitCode) {
-      root.serviceActive = false
+      if (exitCode === 0) root.serviceActive = false
+      var callback = root.stopCallback
+      root.stopCallback = null
       if (root.authAfterStop) {
-        root.beginAuthenticationProcess()
+        if (exitCode === 0) root.beginAuthenticationProcess()
+        else {
+          root.authAfterStop = false
+          root.authenticationBusy = false
+          root.busy = false
+          root.lastError = "Could not stop playback on this computer"
+          root.authenticationFailed(root.lastError)
+        }
         return
       }
       root.busy = false
-      if (exitCode === 0) root.stopped()
-      else root.lastError = "Could not stop playback on this computer"
+      if (exitCode !== 0) root.lastError = "Could not stop playback on this computer"
+      if (callback) callback(exitCode === 0)
+      else if (exitCode === 0) root.stopped()
     }
   }
 
@@ -459,8 +477,8 @@ Item {
     onExited: function(exitCode) {
       root.credentialsClearBusy = false
       root.busy = false
-      root.serviceActive = false
       if (exitCode === 0) {
+        root.serviceActive = false
         root.credentialsAvailable = false
         root.credentialsChecked = true
         root.credentialsCleared()

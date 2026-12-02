@@ -22,8 +22,11 @@ Item {
 
   readonly property string pluginId: manifest && manifest.id
     ? String(manifest.id) : "quickshell.spotify"
-  readonly property string pluginDir: manifest && manifest.__sourceDir
-    ? String(manifest.__sourceDir) : ""
+  readonly property string pluginDir: {
+    var url = String(Qt.resolvedUrl("./"))
+    return url.indexOf("file://") === 0
+      ? decodeURIComponent(url.slice(7)).replace(/\/$/, "") : ""
+  }
   readonly property string homeDirectory: Quickshell.env("HOME") || ""
   readonly property string stateHome: {
     var explicit = String(Quickshell.env("XDG_STATE_HOME") || "").trim()
@@ -53,8 +56,6 @@ Item {
     clientId: ""
   })
   property var settings: Api.shallowCopy(defaultSettingValues)
-  // Settings arrive a tick after construction; until then clientId is the
-  // default, and AuthManager would mistake loading a saved ID for a switch.
   property bool settingsReady: false
 
   readonly property string deviceName: String(settings.deviceName || "Omarchy Spotify").trim() || "Omarchy Spotify"
@@ -101,9 +102,11 @@ Item {
   readonly property bool fullyConnected: daemonManager.playbackReady
     && authManager.loggedIn && daemonManager.credentialsAvailable
   readonly property bool loginBusy: daemonManager.setupBusy
+    || !settingsReady
     || authManager.loginBusy
     || authManager.sessionBusy || !authManager.sessionChecked
     || daemonManager.authenticationBusy || daemonManager.credentialsClearBusy
+    || !!authManager.logoutCallback || (loginFlowActive && daemonManager.busy)
     || !daemonManager.credentialsChecked || !daemonManager.requirementsChecked
   readonly property string loginProgress: loginProgressText()
 
@@ -115,6 +118,7 @@ Item {
   property var remotePlaybackWaiters: []
   property var rememberedRemoteVolumeDevice: null
   property real rememberedRemoteVolumePercent: -1
+  property double rememberedRemoteVolumeAt: 0
   property var pendingRemoteSeek: null
   property var pendingRemoteVolume: null
   property real pendingSliderVolume: -1
@@ -143,14 +147,16 @@ Item {
   readonly property bool lyricsAvailable: showLyrics && currentLyricsSong !== null
   readonly property string lyricsPluginId: "stappmus.lyrics"
   readonly property string lyricsPluginUrl: "https://github.com/stappmus/Omasing.git"
+  property string lyricsHostState: ""
   readonly property string lyricsPluginAvailability: {
+    if (lyricsHostState) return lyricsHostState
     var plugins = pluginRegistry && pluginRegistry.installedPlugins
       ? pluginRegistry.installedPlugins : ({})
-    var installed = !!plugins[lyricsPluginId]
-    var enabled = installed && pluginRegistry
-      && typeof pluginRegistry.inBar === "function"
-      && pluginRegistry.inBar(lyricsPluginId)
-    return Api.optionalPluginState(installed, enabled)
+    return Api.optionalPluginState(!!plugins[lyricsPluginId], !!plugins[lyricsPluginId]
+      && typeof pluginRegistry.inBar === "function" && pluginRegistry.inBar(lyricsPluginId))
+  }
+  function refreshLyricsHostState() {
+    if (!lyricsHostCheck.running) lyricsHostCheck.running = true
   }
   property bool lyricsPluginBusy: false
   property string lyricsPluginOperation: ""
@@ -217,8 +223,16 @@ Item {
   readonly property real volume: pendingSliderVolume >= 0
     ? pendingSliderVolume : reportedSliderVolume
   readonly property bool volumePending: pendingSliderVolume >= 0
-  onReportedSliderVolumeChanged: reconcilePendingSliderVolume()
-  onUseRemotePlaybackChanged: {
+  onReportedSliderVolumeChanged: {
+    reconcilePendingSliderVolume()
+    if (!useRemotePlayback && hasLocalPlayer && activePlayer.volumeSupported) {
+      var localVolume = Api.spotifydVolumeToSlider(activePlayer.volume)
+      if (Api.shouldRememberVolume(localVolume)) lastAudibleVolumes.local = localVolume
+    }
+  }
+  property var lastAudibleVolumes: ({})
+  readonly property string volumeDeviceKey: useRemotePlayback ? playbackDeviceKey(remoteDevice) : "local"
+  onVolumeDeviceKeyChanged: {
     clearPendingSliderVolume()
     volumeFlushQueued = false
     volumeFlushCooling = false
@@ -356,6 +370,7 @@ Item {
   property var topTracks: []
   property var topArtists: []
   property bool homeLoaded: false
+  readonly property string homeUnavailableReason: "Account listening history and top rankings are not supported by this version of the player yet."
   property int homeRequestsPending: 0
   readonly property bool homeLoading: homeRequestsPending > 0
 
@@ -465,7 +480,6 @@ Item {
 
   readonly property bool deviceActivationBusy: spotifyConnectManager.activating
     || (!!pendingConnectDeviceId && spotifyConnectManager.controlling)
-    || connectAuthManager.loginBusy || connectAuthManager.sessionBusy
 
   readonly property int cacheLimit: 200
 
@@ -477,7 +491,9 @@ Item {
   function loginProgressText() {
     if (daemonManager.setupBusy) return "Preparing playback on this computer"
     if (daemonManager.credentialsClearBusy) return "Signing out"
-    if (authManager.loginBusy) return "Approve Spotify access in your browser"
+    if (authManager.loginBusy) return authManager.pairingCode
+      ? "Enter " + authManager.pairingCode + " on Spotify" : "Opening Spotify sign-in"
+    if (!settingsReady) return "Waiting for Spotify settings"
     if (authManager.sessionBusy || !authManager.sessionChecked)
       return "Checking your saved Spotify session"
     if (!daemonManager.requirementsChecked || !daemonManager.credentialsChecked)
@@ -530,7 +546,7 @@ Item {
     next.audioQuality = quality.indexOf("96") === 0 ? "96 kbps"
       : (quality.indexOf("160") === 0 ? "160 kbps" : "320 kbps")
     // A personal Spotify client ID opts out of the shared rate-limit bucket.
-    // Anything that is not a 32-hex ID (including empty) means "keep shipped".
+    // Preserve invalid input so authentication can explain how to correct it.
     var customClientId = String(next.clientId || "").trim()
     next.clientId = customClientId.toLowerCase()
     return next
@@ -557,8 +573,8 @@ Item {
   }
 
   function applySettings(values) {
-    // The bar binds a widget's service before injecting its settings, so the
-    // first push is always an empty object, not a request to reset.
+    // Empty pushes from newly constructed monitor widgets are not resets.
+    // An authoritative layout entry (including id-only defaults) is accepted.
     if (!values || Object.keys(values).length === 0) return
     var previousDeviceName = deviceName
     var next = normalizedSettings(values)
@@ -575,6 +591,7 @@ Item {
   function persistSettings(values) {
     var next = normalizedSettings(Api.assign(Api.shallowCopy(settings), values))
     applySettings(next)
+    settingsReady = true
     if (shell && typeof shell.updateEntryInline === "function")
       shell.updateEntryInline(pluginId, next)
   }
@@ -661,10 +678,10 @@ Item {
       : (shell && shell.barConfig ? { bar: shell.barConfig } : null)
     if (!config) return null
     var layout = config.bar && config.bar.layout ? config.bar.layout : null
-    var sections = ["left", "center", "right"]
+    var sections = layout ? Object.keys(layout) : []
     if (layout) {
       for (var s = 0; s < sections.length; s++) {
-        var rows = Array.isArray(layout[sections[s]]) ? layout[sections[s]] : []
+        var rows = Api.arrayValues(layout[sections[s]])
         for (var i = 0; i < rows.length; i++)
           if (rows[i] && String(rows[i].id || "") === pluginId) return rows[i]
       }
@@ -851,6 +868,7 @@ Item {
   }
 
   function finishLyricsPluginInstallWatch() {
+    refreshLyricsHostState()
     if (lyricsPluginAvailability === "ready") {
       lyricsPluginBusy = false
       lyricsPluginError = ""
@@ -924,7 +942,7 @@ Item {
   property bool localPlaybackStopped: false
 
   function ensureVisibleLocalReceiver() {
-    if (localPlaybackStopped || daemonManager.terminalFailure) return
+    if (localPlaybackStopped || daemonManager.terminalFailure || loginFlowActive) return
     var action = Api.visibleLocalReceiverAction(uiVisible,
       fullyConnected && daemonManager.credentialsAvailable,
       daemonManager.running, daemonManager.busy)
@@ -938,7 +956,7 @@ Item {
   }
 
   function refreshVisibleLocalDevice() {
-    if (localPlaybackStopped || daemonManager.terminalFailure) return
+    if (localPlaybackStopped || daemonManager.terminalFailure || loginFlowActive) return
     var action = Api.visibleLocalReceiverAction(uiVisible,
       fullyConnected && daemonManager.credentialsAvailable,
       daemonManager.running, daemonManager.busy)
@@ -1001,9 +1019,17 @@ Item {
       + "|" + String(item.type || "").trim().toLowerCase()
   }
 
-  function rememberRemoteVolume(device, value) {
+  function rememberRemoteVolume(device, value, observedAt) {
     var volumePercent = Api.normalizeVolumePercent(value)
     if (!device || volumePercent === null) return false
+    var timestamp = observedAt === undefined ? Date.now() : Number(observedAt)
+    if (rememberedRemoteVolumeDevice && Api.playbackDevicesMatch(rememberedRemoteVolumeDevice, device)
+        && timestamp < rememberedRemoteVolumeAt) return false
+    if (Api.shouldRememberVolume(volumePercent / 100)
+        && !(Api.pendingRemoteDeviceMatches(pendingRemoteVolume, device, timestamp)
+          && volumePercent !== pendingRemoteVolume.volumePercent))
+      lastAudibleVolumes[playbackDeviceKey(device)] = volumePercent / 100
+    rememberedRemoteVolumeAt = timestamp
     rememberedRemoteVolumePercent = volumePercent
     rememberedRemoteVolumeDevice = {
       id: String(device.id || ""),
@@ -1030,7 +1056,7 @@ Item {
     var receiver = findDiscoveredReceiver(device)
     if (!receiver || String(receiver.brand || "").toLowerCase() !== "sonos")
       return false
-    return rememberRemoteVolume(device, receiver.volumePercent)
+    return rememberRemoteVolume(device, receiver.volumePercent, receiver.volumeObservedAt || 0)
   }
 
   function remoteControlDeviceSnapshot(device) {
@@ -1177,8 +1203,12 @@ Item {
         localRuntimeDeviceName = device.name
       }
       reconcilePendingRemoteControls(state)
-      if (!rememberDiscoveredReceiverVolume(device))
-        rememberRemoteVolume(device, device.volumePercent)
+      if (!device.restricted && rememberRemoteVolume(device, device.volumePercent)) {
+        // Fresh API state outranks discovery for unrestricted receivers.
+      } else if (!rememberedRemoteVolumeDevice
+          || !Api.playbackDevicesMatch(rememberedRemoteVolumeDevice, device)) {
+        rememberDiscoveredReceiverVolume(device)
+      }
     }
     remotePlayback = state
     verifyRadioPlaybackContext()
@@ -1389,10 +1419,10 @@ Item {
         && contextHref.indexOf("/playlists/" + expectedPlaylist.id) >= 0)
   }
 
-  // Restore the keyring-backed session only when a Spotify API surface is
-  // actually opened. This avoids a network request when the widget is merely
-  // sitting on the bar and local MPRIS controls are sufficient.
+  // Retry a saved native session when a Spotify surface is opened.
   function activate(view) {
+    if (daemonManager.credentialsClearBusy) return
+    if (!authManager.loggedIn && authManager.sessionChecked) authManager.restoreSession()
     activeView = normalizedView(view)
     authManager.withAccessToken(function(token, error) {
       if (token) {
@@ -1783,10 +1813,7 @@ Item {
         var nextPlaylistPosition = isFinite(responseOffset)
           ? Math.max(0, Math.floor(responseOffset)) : fallbackPosition
         var page = Api.normalizePage(payload, function(value) {
-          var position = nextPlaylistPosition++
-          var normalized = Api.normalizeTrack(value, 96)
-          if (normalized) normalized.playlistPosition = position
-          return normalized
+          return Api.normalizePlaylistEntry(value, nextPlaylistPosition++, payload.snapshot_id)
         })
         // A playlist can intentionally contain the same track more than
         // once. Preserve every occurrence so visible indexes continue to
@@ -1996,16 +2023,26 @@ Item {
       openDetail(detailItem, "", restoredDetailItemCount)
   }
 
-  function removePlaylistItem(item, index, playlist) {
+  function removePlaylistItem(item, playlist) {
     var target = playlist || selectedPlaylist
     if (!item || !item.uri || !playlistEditable(target) || playlistActionBusy) return
+    var position = item.playlistPosition
+    var revision = item.playlistSnapshot || target.snapshotId
+    if (!Number.isInteger(position) || position < 0 || !revision) {
+      reloadPlaylist(target)
+      fail("Reloading the playlist. Select the track again to remove it.")
+      return
+    }
     playlistActionBusy = true
-    var body = { items: [{ uri: item.uri }] }
-    if (target.snapshotId) body.snapshot_id = target.snapshotId
+    var body = { items: [{ uri: item.uri, positions: [position] }], snapshot_id: revision }
     spotifyApi.request("DELETE", "/playlists/" + encodeURIComponent(String(target.id)) + "/items",
       null, body, function(status, payload, error) {
         root.playlistActionBusy = false
-        if (error) { root.fail(error); return }
+        if (error) {
+          if (status === 409) root.reloadPlaylist(target)
+          root.fail(error)
+          return
+        }
         root.updatePlaylistSnapshot(target.id, payload && payload.snapshot_id)
         root.succeed("Removed from playlist")
         root.reloadPlaylist(target)
@@ -2024,10 +2061,12 @@ Item {
       && String(detailItem.id || "") === playlistId
     var orderingItems = Array.isArray(sourceItems) ? sourceItems
       : (selectedMatches ? playlistItems : (detailMatches ? detailItems : []))
+    var sourceRow = orderingItems[sourceIndex]
+    var revision = (sourceRow && sourceRow.playlistSnapshot) || target.snapshotId
     var body = orderingItems.length
       ? Api.playlistReorderBodyForItems(orderingItems, sourceIndex,
         destinationIndex, Math.max(length, Number(target.total) || 0),
-        target.snapshotId)
+        revision)
       : Api.playlistReorderBody(sourceIndex, destinationIndex, length,
         target ? target.snapshotId : "")
     if (!body) return
@@ -2056,10 +2095,12 @@ Item {
           if (detailMatches && root.detailItem && root.detailItem.type === "playlist"
               && String(root.detailItem.id || "") === playlistId)
             root.detailItems = previousDetailItems
+          if (status === 409) root.reloadPlaylist(target)
           root.fail(error)
           return
         }
         root.updatePlaylistSnapshot(target.id, payload && payload.snapshot_id)
+        root.reloadPlaylist(target)
         root.succeed("Playlist order updated")
       })
   }
@@ -2082,20 +2123,19 @@ Item {
   function detailPageFromPayload(payload, type, parent) {
     var container = payload || {}
     if (type === "album") container = payload && payload.tracks ? payload.tracks : container
-    else if (type === "playlist")
-      container = payload && (payload.items || payload.tracks) ? (payload.items || payload.tracks) : container
+    else if (type === "playlist" && !Array.isArray(container.items))
+      container = container.items || container.tracks || container
     else if (type === "show") container = payload && payload.episodes ? payload.episodes : container
     else if (type === "audiobook")
       container = payload && payload.chapters ? payload.chapters : container
     var nextPlaylistPosition = Math.max(0,
       Math.floor(Number(container.offset) || 0))
     return Api.normalizePage(container, function(value) {
-      var position = nextPlaylistPosition++
-      var normalized = type === "artist" ? Api.normalizeContext(value, 96)
+      if (type === "playlist")
+        return Api.normalizePlaylistEntry(value, nextPlaylistPosition++,
+          container.snapshot_id || payload.snapshot_id)
+      return type === "artist" ? Api.normalizeContext(value, 96)
         : Api.normalizeTrack(value, 96, parent)
-      if (normalized && type === "playlist")
-        normalized.playlistPosition = position
-      return normalized
     })
   }
 
@@ -2145,6 +2185,15 @@ Item {
         root.loadArtistThisIs(serial, parent)
         root.findArtistMusic(initialArtistQuery, serial, parent)
         return
+      }
+      if (type === "playlist") {
+        var summary = payload && (payload.items || payload.tracks)
+        if (summary && !Array.isArray(summary) && !Array.isArray(summary.items)) {
+          root.detailLoading = false
+          root.detailNext = metadataPath + "/items?limit=50"
+          root.loadMoreDetail()
+          return
+        }
       }
       var page = root.detailPageFromPayload(payload, type, parent)
       root.detailItems = page.items
@@ -2320,6 +2369,7 @@ Item {
       root.detailLoading = false
       if (error) {
         root.detailRestoreTargetCount = 0
+        if (!root.detailItems.length) root.detailMessage = error
         root.fail(error)
         return
       }
@@ -2404,6 +2454,11 @@ Item {
   }
 
   function loadHome() {
+    if (spotifyApi.nativeSession) {
+      homeRequestsPending = 0
+      homeLoaded = true
+      return
+    }
     if (homeLoading) return
     var expected = dataSerial
     homeLoaded = false
@@ -2557,10 +2612,12 @@ Item {
     var current = remoteDevice && remoteDevice.active === true ? remoteDevice : null
     var currentVolume = Api.normalizeVolumePercent(
       current ? current.volumePercent : null)
-    var localVolumePreferred = current
-      ? rememberDiscoveredReceiverVolume(current) : false
-    if (current && !localVolumePreferred && currentVolume !== null)
-      rememberRemoteVolume(current, currentVolume)
+    // Merging old discovery data must never overwrite a newer volume.
+    if (current && (!rememberedRemoteVolumeDevice
+        || !Api.playbackDevicesMatch(rememberedRemoteVolumeDevice, current))) {
+      if (!rememberDiscoveredReceiverVolume(current) && currentVolume !== null)
+        rememberRemoteVolume(current, currentVolume)
+    }
     var currentMatched = false
     var localById = ({})
     for (var i = 0; i < local.length; i++) localById[String(local[i].id || "")] = local[i]
@@ -2848,28 +2905,30 @@ Item {
   function beginConnectAuthorization(device) {
     if (!device || !device.id || pendingConnectDeviceId !== device.id) return
     pendingConnectWakeTried = false
-    if (Api.spotifyConnectTokenType(device.tokenType) !== "default") {
-      statusMessage = "Checking permission for " + device.name
-      connectAuthManager.withAccessToken(function(token, error) {
-        if (root.pendingConnectDeviceId !== device.id) return
-        if (token) {
-          root.statusMessage = "Connecting to " + device.name
-          spotifyConnectManager.activate(device.id, token)
-        } else {
-          root.statusMessage = "Approve speaker access in your browser"
-          connectAuthManager.beginLogin()
-        }
-      })
-    } else {
-      statusMessage = "Connecting to " + device.name
-      spotifyConnectManager.activate(device.id, "")
+    if (Api.spotifyConnectTokenType(device.tokenType) === "default") {
+      pendingConnectDeviceId = ""
+      fail("Start Spotify on this speaker before selecting it here")
+      return
     }
+    statusMessage = "Checking permission for " + device.name
+    authManager.withConnectCredentials(function(credentials, error) {
+      if (root.pendingConnectDeviceId !== device.id) return
+      if (!credentials) {
+        root.pendingConnectDeviceId = ""
+        root.fail(error || "Spotify could not connect this speaker")
+        return
+      }
+      root.statusMessage = "Connecting to " + device.name
+      spotifyConnectManager.activate(device.id, credentials)
+    })
   }
 
   function selectDevice(id, transferPlayback) {
     var device = deviceForId(id)
     if (!device) return
     if (!device.id || (device.restricted && !device.activationRequired)) return
+    spotifyConnectManager.discardQueuedControls()
+    playbackFollowUpTimer.stop()
     selectedDeviceId = device.id
     selectedDeviceExplicit = true
     noteActivity()
@@ -2968,6 +3027,11 @@ Item {
     if (target && !target.local) {
       localActivationRequested = false
       sendPendingPlayback(Api.playbackTargetDeviceId(target, selectedDeviceExplicit))
+      return
+    }
+    if (!daemonManager.credentialsChecked && (!target || target.local)) {
+      fail("Local playback credentials are still being checked. Try again shortly.")
+      clearPendingPlayback()
       return
     }
     if (!daemonManager.credentialsAvailable && (!target || target.local)) {
@@ -3267,13 +3331,15 @@ Item {
 
   function sendSonosControl(action, value) {
     if (!sonosControlAvailable || !sonosControlDevice.id) return false
-    if (!spotifyConnectManager.controlling)
-      spotifyConnectManager.control(sonosControlDevice.id, action, value)
+    if (!spotifyConnectManager.control(sonosControlDevice.id, action, value))
+      fail("The speaker command could not be queued. Try again.")
+    // This receiver owns the command even if rejected: do not send it again
+    // through the Web API to an unrelated active device.
     return true
   }
 
   function sonosPlayMode(nextRepeat, nextShuffle) {
-    if (nextRepeat === "track") return "REPEAT_ONE"
+    if (nextRepeat === "track") return nextShuffle ? "SHUFFLE_REPEAT_ONE" : "REPEAT_ONE"
     if (nextShuffle) return nextRepeat === "context" ? "SHUFFLE" : "SHUFFLE_NOREPEAT"
     return nextRepeat === "context" ? "REPEAT_ALL" : "NORMAL"
   }
@@ -3298,9 +3364,10 @@ Item {
           nextDevice.volumePercent)
     } else if (action === "mode") {
       var mode = String(value || "").toUpperCase()
-      nextState.repeatMode = mode === "REPEAT_ONE" ? "track"
+      nextState.repeatMode = (mode === "REPEAT_ONE" || mode === "SHUFFLE_REPEAT_ONE") ? "track"
         : (mode === "REPEAT_ALL" || mode === "SHUFFLE" ? "context" : "off")
       nextState.shuffle = mode === "SHUFFLE" || mode === "SHUFFLE_NOREPEAT"
+        || mode === "SHUFFLE_REPEAT_ONE"
     }
     remotePlayback = nextState
     playbackPositionTick++
@@ -3375,8 +3442,11 @@ Item {
   }
 
   function remotePlayerAction(method, path, query) {
-    apiAction(method, path, query, null, "",
-      function(ok) { if (ok) root.loadPlaybackState() })
+    apiAction(method, path, query, null, "", function(ok) {
+      if (!ok) return
+      root.loadPlaybackState()
+      playbackFollowUpTimer.restart()
+    })
   }
 
   function seekSeconds(seconds) {
@@ -3396,8 +3466,18 @@ Item {
     })
   }
 
+  function toggleMute() {
+    if (!volumeSupported) return
+    var remembered = lastAudibleVolumes[volumeDeviceKey]
+    setVolume(Api.shouldRememberVolume(volume) ? 0
+      : Api.unmuteVolume(remembered === undefined ? 0.5 : remembered))
+  }
+
   function setVolume(value, live) {
     var sliderValue = Math.max(0, Math.min(1, Number(value) || 0))
+    var audible = Api.shouldRememberVolume(sliderValue) ? sliderValue : volume
+    if (Api.shouldRememberVolume(audible))
+      lastAudibleVolumes[volumeDeviceKey] = audible
     noteActivity()
     if (live === true) {
       volumeLiveActive = true
@@ -3560,15 +3640,18 @@ Item {
   }
 
   function login() {
-    if (authManager.loginBusy || authManager.sessionBusy
-        || daemonManager.setupBusy || daemonManager.authenticationBusy) return
+    if (loginBusy) return
     noteActivity()
     lastError = ""
     statusClearTimer.stop()
     statusMessage = ""
     loginFlowActive = true
+    if (!daemonManager.playbackReady || daemonManager.usingFallbackRuntime) {
+      daemonManager.setupPlayback()
+      return
+    }
     if (!authManager.loggedIn) {
-      authManager.beginLogin()
+      beginAccountLogin()
       return
     }
     continueLocalPlaybackSetup()
@@ -3579,10 +3662,11 @@ Item {
       daemonManager.setupPlayback()
       return
     }
-    if (!daemonManager.credentialsAvailable) {
-      daemonManager.authenticate()
+    if (!authManager.loggedIn) {
+      beginAccountLogin()
       return
     }
+    daemonManager.checkCredentials()
     finishLoginFlow()
   }
 
@@ -3591,7 +3675,6 @@ Item {
     lastError = ""
     statusMessage = ""
     authManager.cancelLogin()
-    connectAuthManager.cancelLogin()
     daemonManager.cancelAuthentication()
   }
 
@@ -3602,7 +3685,22 @@ Item {
     statusClearTimer.stop()
     statusMessage = ""
     loginFlowActive = true
-    authManager.beginLogin()
+    beginAccountLogin()
+  }
+
+  function beginAccountLogin() {
+    // A running playback daemon holds its original credentials in memory.
+    cancelVisibleLocalDeviceRefresh()
+    clearPendingPlayback()
+    daemonManager.stop(function(stopped) {
+      if (!root.loginFlowActive) return
+      if (!stopped) {
+        root.loginFlowActive = false
+        root.fail("Could not stop local playback before switching Spotify accounts")
+        return
+      }
+      authManager.beginLogin()
+    })
   }
 
   function finishLoginFlow() {
@@ -3617,13 +3715,10 @@ Item {
   function logout() {
     if (loginBusy || daemonManager.busy) return
     loginFlowActive = false
-    dataSerial++
     clearPendingPlayback()
     deviceProbeTimer.stop()
     spotifyApi.cancelSearch()
-    daemonManager.clearCredentials()
-    connectAuthManager.logout()
-    authManager.logout()
+    authManager.logout(function() { daemonManager.clearCredentials() })
     clearData()
   }
 
@@ -3670,6 +3765,7 @@ Item {
     remotePlayback = null
     remotePlaybackLoading = false
     remotePlaybackWaiters = []
+    lastAudibleVolumes = ({})
     rememberedRemoteVolumeDevice = null
     rememberedRemoteVolumePercent = -1
     pendingRemoteSeek = null
@@ -3769,6 +3865,7 @@ Item {
   onShellChanged: settingsSync.restart()
   onUiVisibleChanged: {
     if (uiVisible) {
+      refreshLyricsHostState()
       ensureVisibleLocalReceiver()
       syncCurrentTrackSaved(true)
       updateSleepCountdown()
@@ -3783,6 +3880,7 @@ Item {
   Component.onCompleted: {
     ensureStateDir.running = true
     settingsSync.start()
+    refreshLyricsHostState()
     daemonManager.refreshStatus()
   }
 
@@ -3797,17 +3895,16 @@ Item {
     target: authManager
     function onLoginSucceeded() {
       root.syncCurrentTrackSaved(true)
-      var continueSetup = root.loginFlowActive && (!root.daemon.playbackReady
-        || !root.daemon.credentialsAvailable)
+      daemonManager.checkCredentials()
       root.finishLoginFlow()
-      if (continueSetup) {
-        root.loginFlowActive = true
-        root.succeed("Spotify connected · finishing playback on this computer")
-        root.continueLocalPlaybackSetup()
-      }
+      if (root.uiVisible) root.ensureVisibleLocalReceiver()
       if (root.localActivationRequested) deviceProbeTimer.restart()
     }
     function onLoggedOut() {
+      root.dataSerial++
+      spotifyConnectManager.cancelActivation()
+      spotifyConnectManager.discardQueuedControls()
+      playbackFollowUpTimer.stop()
       spotifyApi.cancelAll()
       root.clearData()
     }
@@ -3856,6 +3953,7 @@ Item {
   Connections {
     target: spotifyConnectManager
     function onRefreshed() {
+      if (root.remoteDevice) root.rememberDiscoveredReceiverVolume(root.remoteDevice)
       var error = root.pendingDeviceLoadError
       root.pendingDeviceLoadError = ""
       root.finishDeviceLoad(null, error)
@@ -3891,6 +3989,7 @@ Item {
         connectActivationTimer.restart()
         return
       }
+      if (!root.sonosControlDevice || root.sonosControlDevice.id !== deviceId) return
       root.applySonosControlResult(action, value)
       root.reconcilePendingRemoteControls(root.remotePlayback)
       sonosControlRefreshTimer.restart()
@@ -3913,29 +4012,10 @@ Item {
     }
   }
 
-  Connections {
-    target: connectAuthManager
-    function onLoginSucceeded() {
-      var requested = root.pendingConnectDeviceId
-      var device = root.deviceForId(requested)
-      if (!requested || !device) return
-      root.statusMessage = "Connecting to " + device.name
-      connectAuthManager.withAccessToken(function(token, error) {
-        if (root.pendingConnectDeviceId !== requested) return
-        if (token) spotifyConnectManager.activate(requested, token)
-        else {
-          root.pendingConnectDeviceId = ""
-          root.fail(error || "Spotify could not authorize this speaker")
-        }
-      })
-    }
-    function onSessionUnavailable(reason) {
-      if (!root.pendingConnectDeviceId) return
-      root.pendingConnectDeviceId = ""
-      root.connectActivationAttempts = 0
-      root.pendingConnectWakeTried = false
-      root.fail(reason || "Spotify could not authorize this speaker")
-    }
+  Timer {
+    interval: 3000
+    running: !root.settingsReady
+    onTriggered: root.settingsReady = true
   }
 
   Timer {
@@ -3970,10 +4050,32 @@ Item {
   }
 
   Process {
+    id: lyricsHostCheck
+    command: ["timeout", "5", "omarchy", "plugin", "list", "--json"]
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector { waitForEnd: true }
+    onExited: function(code) {
+      if (!root || code !== 0) return
+      var entries = Api.parseJson(stdout.text, null)
+      if (!Array.isArray(entries)) return
+      var match = entries.find(function(item) { return item.id === root.lyricsPluginId })
+      root.lyricsHostState = Api.optionalPluginState(!!match, !!match && match.enabled === true)
+    }
+  }
+
+  Timer {
+    interval: 15000
+    repeat: true
+    running: root.uiVisible && root.sonosControlAvailable && !spotifyConnectManager.loading
+    onTriggered: spotifyConnectManager.refresh()
+  }
+
+  Process {
     id: ensureStateDir
     running: false
     command: ["/usr/bin/mkdir", "-p", root.stateDir]
     onExited: {
+      if (!root) return
       if (!root.sessionFileReady) sessionFile.reload()
       else if (root.sessionFileDirty) root.flushSessionFile()
     }
@@ -4049,6 +4151,13 @@ Item {
     interval: 750
     repeat: false
     onTriggered: root.refreshActivatedConnectDevice()
+  }
+
+  Timer {
+    id: playbackFollowUpTimer
+    interval: 2000
+    onTriggered: if (root.auth.loggedIn && !root.remotePlaybackLoading)
+      root.loadPlaybackState()
   }
 
   Timer {
@@ -4161,31 +4270,16 @@ Item {
       root.finishSleepTimer()
   }
 
-  AuthManager {
+  NativeSession {
     id: authManager
     pluginDir: root.pluginDir
-    customClientId: settings.clientId
-    settingsReady: root.settingsReady
-  }
-
-  // Never leave auth gated if no configured entry or widget settings arrive.
-  Timer {
-    interval: 3000
-    running: !root.settingsReady
-    onTriggered: root.settingsReady = true
-  }
-
-  AuthManager {
-    id: connectAuthManager
-    pluginDir: root.pluginDir
-    clientId: "65b708073fc0480ea92a077233ca87bd"
-    oauthPort: 8990
-    scopes: ["streaming"]
+    enabled: root.settingsReady && daemonManager.playbackReady && !daemonManager.usingFallbackRuntime
   }
 
   SpotifyApi {
     id: spotifyApi
     auth: authManager
+    nativeSession: authManager
   }
 
   SpotifyConnectManager {

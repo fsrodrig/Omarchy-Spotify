@@ -4,6 +4,7 @@ mod failure;
 mod mpris;
 mod protocol;
 mod socket;
+mod spotify;
 mod state;
 
 use std::path::PathBuf;
@@ -18,6 +19,9 @@ use crate::{config::BackendConfig, state::StateStore};
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Print notices for locally maintained third-party code.
+    #[arg(long, global = true)]
+    licenses: bool,
     #[arg(long, global = true)]
     config_path: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -31,10 +35,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Serve native login and browsing over private stdin/stdout.
+    Session,
     /// Validate configuration without connecting to Spotify.
     Check,
+    /// Remove Spotify credentials from durable state and legacy caches.
+    ClearCredentials,
     /// Authorize local playback and store a private reusable credential.
     Authenticate {
+        /// Accepted for older launch scripts; device login uses no callback port.
         #[arg(long, default_value_t = 8000)]
         oauth_port: u16,
     },
@@ -69,8 +78,32 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn launch(cli: Cli) -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    if cli.licenses {
+        println!("{}", spotify::LICENSE_NOTICE);
+        return Ok(());
+    }
+    if matches!(
+        cli.action,
+        Some(Action::Session | Action::Authenticate { .. })
+    ) {
+        // Librespot includes account tokens in trace messages.
+        env_logger::Builder::new()
+            .filter_level(log::LevelFilter::Error)
+            .init();
+    } else {
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    }
     let config_path = cli.config_path.unwrap_or_else(config::default_config_path);
+    if matches!(cli.action, Some(Action::ClearCredentials)) {
+        return match BackendConfig::load(&config_path) {
+            Ok(config) => spotify::clear_credentials(Some(&config)),
+            Err(_) if !config_path.try_exists()? => spotify::clear_credentials(None),
+            Err(error) => {
+                spotify::clear_credentials(None)?;
+                Err(error.context(failure::Failure::InvalidConfiguration))
+            }
+        };
+    }
     let mut config =
         BackendConfig::load(&config_path).context(failure::Failure::InvalidConfiguration)?;
     if let Some(device_name) = cli.device_name {
@@ -85,6 +118,7 @@ async fn launch(cli: Cli) -> Result<()> {
     }
 
     match cli.action {
+        Some(Action::Session) => return spotify::serve(config).await,
         Some(Action::Check) => {
             println!("{}", serde_json::to_string(&config.summary())?);
             return Ok(());
@@ -92,6 +126,7 @@ async fn launch(cli: Cli) -> Result<()> {
         Some(Action::Authenticate { oauth_port }) => {
             return engine::authenticate(&config, oauth_port).await;
         }
+        Some(Action::ClearCredentials) => unreachable!("handled before loading config"),
         None => {}
     }
 

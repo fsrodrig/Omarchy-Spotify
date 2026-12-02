@@ -27,8 +27,8 @@ Requires Omarchy 4 and a personal Spotify Premium account.
 - **Made for Omarchy.** Every color follows your current theme automatically,
   including light themes.
 - **Always within reach.** Play, pause, skip, seek, change volume, or open
-  lyrics from the mini player in your bar. Your last song stays loaded, so
-  Play picks up where you left off even after the player has gone idle.
+  lyrics from the mini player in your bar. Play resumes a paused track while
+  Spotify still has it loaded on the selected device.
 - **Your full music library.** Search Spotify, browse artists and albums,
   manage playlists and the queue, and move playback between Spotify Connect
   devices.
@@ -143,28 +143,33 @@ can move the widget later with Omarchy's bar controls.
 Local playback installs an exact-version backend only after its GitHub build
 provenance matches this plugin version's tag and the checkout's backend inputs
 still match that tagged source. If verification is unavailable, setup builds
-the locked Rust source locally or offers Omarchy's packaged `spotifyd` fallback
-instead of executing an unverified download.
+the locked Rust source locally. The native backend is required for account sign-in;
+setup never reports a playback-only fallback as a complete installation.
 
-## Seeing "Spotify is busy." or slow searches?
+## Log in with Spotify
 
-The plugin's Spotify Web API client ID is shared by every install worldwide,
-and Spotify rate-limits requests **per app**, not per user. When that shared
-quota runs out you see `Spotify is busy. Try again in N seconds.` and searches
-that stall even though nothing is wrong on your side.
+Choose **Log in with Spotify**, approve the pairing prompt on Spotify's website,
+and return to the player. If Spotify asks for a code, it is shown in the player.
+The same login connects your library, search and local playback, and is remembered
+across restarts. Spotify Premium is required. No Developer app, client ID, client
+secret or callback URL needs to be configured.
 
-You can use a personal [Spotify Developer app](https://developer.spotify.com/dashboard)
-with a separate quota. This does not provide unlimited requests or restore restricted endpoints.
+The native login and browsing implementation is built from this repository into
+our playback backend. It does not run spotatui or depend on its releases or a
+third-party proxy. It uses Spotify's unofficial native interfaces, which may need
+maintenance when Spotify changes them. Existing playback credentials are reused;
+old Web API keyring entries are left untouched.
 
-1. Add `http://127.0.0.1:8989/login` as the app's redirect URI.
-2. Set **Spotify Developer app client ID** in the plugin settings. Leave it empty
-   to use the shipped app. Invalid IDs produce an error.
-3. Authorize the selected app. Changing the ID clears the current session and
-   account data; stored sessions are isolated by client ID.
+Account-wide listening history/top rankings, related artists and audiobooks are
+not currently implemented in the native backend. Unsupported requests return an
+explicit error rather than pretending the account has no items.
 
-Development apps require an eligible Premium owner and allowlisted users, and
-have endpoint restrictions. See Spotify's [quota modes](https://developer.spotify.com/documentation/web-api/concepts/quota-modes).
-The local Connect authorization remains separate.
+The plugin can activate nearby speakers that accept a Spotify receiver-scoped
+credential. For older speakers that require a reusable account credential,
+start Spotify on the speaker first, then select it in the plugin.
+
+After upgrading, restart the Omarchy shell so retained plugin services load the
+new code.
 
 ## Remove it completely
 

@@ -125,7 +125,7 @@ fn config_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".config"))
 }
 
-fn default_cache_root() -> PathBuf {
+pub fn default_cache_root() -> PathBuf {
     env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
@@ -133,7 +133,7 @@ fn default_cache_root() -> PathBuf {
         .join("spotifyd")
 }
 
-fn default_credentials_root() -> PathBuf {
+pub fn default_credentials_root() -> PathBuf {
     env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))

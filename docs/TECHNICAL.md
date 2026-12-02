@@ -96,15 +96,21 @@ from reloading the plugin — and killing the build — mid-setup. A stale
 
 ## Authentication
 
-Web API access uses Spotify's Authorization Code with PKCE flow and the public
-application identity also used by `spotify-player` and ncspot. The fixed callback
-is `http://127.0.0.1:8989/login`. The playback backend performs its independent
-browser authorization on loopback port `8000`. Receivers that advertise the
-`accesstoken` or `authorization_code` token type use a separate, on-demand,
-streaming-only PKCE grant on port `8990`.
+`NativeSession.qml` supervises the repository's backend `session` command over
+private stdin/stdout. The backend owns device authorization, native collection,
+playlist, search, catalogue and Connect requests. No TCP callback port, personal
+Developer app, Web API grant or external proxy is involved. Browser pairing is
+performed on Spotify's website, then a reusable librespot credential serves both
+browsing and playback. Native protocol extensions are implemented locally using
+the existing pinned librespot dependency. Adapted JSON mapping code retains its
+MIT attribution in `THIRD_PARTY_NOTICES.md`; spotatui is not a dependency.
 
-No client secret or Spotify password enters the plugin. OAuth refresh tokens
-are written to GNOME Keyring over stdin and separated by client identity.
+Session cancellation and logout terminate the browsing process, discarding all
+account-specific caches and pending requests. Playlist mutations are never
+retried automatically. Switching accounts stops local playback before browser
+pairing. Logout stops both playback services before clearing durable and legacy
+credentials. Old client-scoped keyring entries are left in place.
+
 Reusable local-playback authorization is stored with owner-only permissions in
 `$XDG_STATE_HOME/omarchy-spotify`; older credentials under `$XDG_CACHE_HOME`
 are accepted once and migrated so clearing disposable caches cannot deauthorize
@@ -112,19 +118,9 @@ this computer. Player restore state (last tab, filters, search history, and
 similar) is written to `$XDG_STATE_HOME/omarchy-spotify/session.json` so it
 does not pollute Omarchy's `shell.json`. Older copies kept as plugin settings
 are read once and removed from `shell.json` after that file is written.
-Short-lived access tokens and PKCE values remain in the shell process. OAuth
-state is checked, callback listeners bind explicitly to IPv4 loopback, API URLs
-are restricted to
-`https://api.spotify.com/v1`, and sensitive credential patterns are redacted
-before an error can reach the interface.
-
-The app requests only the library, follow, listening-history, playlist,
-playback-position, and playback-control permissions used by visible features.
-It does not request profile or email permissions.
-
-The Spotify account grant unlocks search, library, and remote control. Local
-playback remains a separate approval. The full player and mini-player stay
-usable after the account connects, even while that second step is unfinished.
+The session bridge accepts Spotify API-shaped paths and restricts absolute URLs
+to `https://api.spotify.com/v1`. It dispatches those paths through the native
+session. A saved native sign-in authorizes both browsing and local playback.
 
 ## Local Spotify Connect
 
@@ -135,12 +131,11 @@ the target rather than silently moving playback locally; Spotify may reject the
 new selection when it does not allow Web API control. The app can perform a
 one-shot `_spotify-connect._tcp` lookup for nearby receivers omitted from
 Spotify's device response. It also resolves opaque Web API device names against
-the matching locally advertised alias. For ordinary receivers, the helper
-re-encrypts local playback's owner-only reusable credential for the receiver's
-ephemeral ZeroConf key. Access-token receivers such as JBL receive the
-short-lived streaming token as the ZeroConf blob, with a device-scoped mint
-and the reusable credential as fallbacks; authorization-code receivers such
-as Sonos receive a receiver-scoped code exchanged from that grant.
+the matching locally advertised alias. The account bearer travels over private
+process pipes to the helper, which exchanges it with Spotify over HTTPS without
+following redirects. The receiver gets only the resulting device-scoped access
+token or Connect authorization code. Receivers that require a reusable account
+credential must already be active in Spotify before the plugin can select them.
 It then waits for Spotify to report the genuine device before transferring
 playback when needed. It never asks for or stores the user's password.
 

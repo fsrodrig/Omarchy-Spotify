@@ -87,8 +87,14 @@ case $action in
     systemctl --user start "$unit"
     ;;
   stop)
-    systemctl --user stop "$backend_unit" 2>/dev/null || true
-    systemctl --user stop "$fallback_unit" 2>/dev/null || true
+    stopped=0
+    for unit in "$backend_unit" "$fallback_unit"; do
+      if ! systemctl --user stop "$unit" 2>/dev/null; then
+        state=$(systemctl --user show "$unit" --property=ActiveState --value 2>/dev/null || true)
+        [[ $state == inactive || $state == failed ]] || stopped=1
+      fi
+    done
+    exit "$stopped"
     ;;
   status)
     unit=$(preferred_unit) || exit 1

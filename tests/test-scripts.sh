@@ -26,7 +26,7 @@ mkdir -p "$release_source/scripts" "$release_mock_bin" "$release_fixture"
 while IFS= read -r backend_file; do
   mkdir -p "$release_source/$(dirname -- "$backend_file")"
   cp -- "$source_root/$backend_file" "$release_source/$backend_file"
-done < <(git -C "$source_root" ls-files backend)
+done < <(cd "$source_root" && rg --files backend)
 cp -- "$source_root/scripts/build-backend.sh" \
   "$source_root/scripts/backend-source-id.sh" "$release_source/scripts/"
 cp -- "$source_root/manifest.json" "$source_root/rust-toolchain.toml" \
@@ -36,8 +36,8 @@ git -C "$release_source" config user.name "Omarchy Spotify tests"
 git -C "$release_source" config user.email "tests@example.invalid"
 git -C "$release_source" add .
 git -C "$release_source" commit -qm "Release source"
-git -C "$release_source" tag -a v1.0.4 -m "Release v1.0.4"
-release_commit=$(git -C "$release_source" rev-parse 'refs/tags/v1.0.4^{commit}')
+git -C "$release_source" tag -a v1.1.0 -m "Release v1.1.0"
+release_commit=$(git -C "$release_source" rev-parse 'refs/tags/v1.1.0^{commit}')
 printf '%s\n' 'UI-only change after the release' >"$release_source/Panel.qml"
 git -C "$release_source" add Panel.qml
 git -C "$release_source" commit -qm "Change only the UI"
@@ -103,8 +103,28 @@ cmp -s -- "$release_asset" "$release_runtime/omarchy-spotify-backend"
 grep -q -- "--source-digest $release_commit" "$release_gh_log"
 [[ ! -s $release_cargo_log ]]
 
-printf '%s\n' '// committed backend change' >>"$release_source/backend/src/main.rs"
-git -C "$release_source" add backend/src/main.rs
+# Rejected artifacts are never installed, and explain why source fallback ran.
+for rejection in checksum attestation; do
+  expected_digest="$release_commit"
+  if [[ $rejection == checksum ]]; then
+    printf '%064d  %s\n' 0 "$release_asset_name" > "$release_sums"
+  else
+    expected_digest=invalid
+  fi
+  PATH="$release_mock_bin:$PATH" \
+  TEST_RELEASE_ASSET="$release_asset" TEST_RELEASE_SUMS="$release_sums" \
+  TEST_EXPECTED_DIGEST="$expected_digest" TEST_GH_LOG="$release_gh_log" \
+  TEST_CARGO_LOG="$release_cargo_log" OMARCHY_SPOTIFY_RUNTIME_DIR="$release_runtime" \
+  CARGO_TARGET_DIR="$release_target" \
+    "$release_source/scripts/build-backend.sh" > "$test_root/rejected-output" 2>&1
+  grep -q 'Downloaded release was not verified' "$test_root/rejected-output"
+  grep -q 'mock changed-source build' "$release_runtime/omarchy-spotify-backend"
+  [[ $(<"$release_runtime/backend-origin") == source-build:* ]]
+  printf '%s  %s\n' "${release_hash%% *}" "$release_asset_name" > "$release_sums"
+done
+
+printf '%s\n' '// committed backend change' >>"$release_source/backend/src/spotify/transport.rs"
+git -C "$release_source" add backend/src/spotify/transport.rs
 git -C "$release_source" commit -qm "Change backend after release"
 : >"$release_gh_log"
 : >"$release_cargo_log"
@@ -195,6 +215,8 @@ printf '%s\n' \
   'if [ "${1:-}" = "--user" ]; then shift; fi' \
   'if [ "${1:-}" = "is-enabled" ]; then exit 1; fi' \
   'if [ "${1:-}" = "is-active" ]; then [ "${TEST_SERVICE_ACTIVE:-0}" = 1 ]; exit; fi' \
+  'if [ "${1:-}" = "stop" ] && [ "${TEST_STOP_FAILS:-0}" = 1 ]; then exit 1; fi' \
+  'if [ "${1:-}" = "show" ] && [ "${TEST_STOP_FAILS:-0}" = 1 ]; then echo active; fi' \
   'exit 0' >"$mock_bin/systemctl"
 printf '%s\n' \
   '#!/bin/sh' \
@@ -211,8 +233,6 @@ chmod 755 "$mock_bin/cargo" "$mock_bin/spotifyd" "$mock_bin/systemctl" \
   "$mock_bin/secret-tool" "$mock_bin/omarchy"
 
 [[ -x $source_root/scripts/spotify-connect-device.py ]]
-"$source_root/scripts/spotify-connect-device.py" self-test |
-  jq -e '.status == "ok"' >/dev/null
 
 PATH="$mock_bin:$PATH" \
 XDG_CONFIG_HOME="$runtime_config" \
@@ -243,17 +263,17 @@ OMARCHY_SPOTIFY_RUNTIME_DIR="$runtime_backend" \
 find "$runtime_config" -maxdepth 1 -type d -name 'omarchy-spotify.bak.*' \
   | grep -q .
 
-# The in-app first-run wrapper must complete the unprivileged setup directly
-# when spotifyd is already present.
-PATH="$mock_bin:$PATH" \
+# A playback-only fallback must not be reported as a successful native setup.
+if PATH="$mock_bin:$PATH" \
 XDG_CONFIG_HOME="$runtime_config" \
 XDG_CACHE_HOME="$runtime_cache" \
 XDG_STATE_HOME="$runtime_state" \
 OMARCHY_SPOTIFY_RUNTIME_DIR="$runtime_backend" \
 OMARCHY_SPOTIFY_SKIP_BACKEND_BUILD=1 \
-  "$source_root/scripts/setup-playback.sh" >/dev/null
-[[ -f $runtime_spotify_config && -f $runtime_unit ]]
-grep -qx 'device_name = "Omarchy Spotify"' "$runtime_spotify_config"
+  "$source_root/scripts/setup-playback.sh" >/dev/null 2>&1; then
+  echo "Native setup accepted a playback-only fallback" >&2
+  exit 1
+fi
 
 # A clean source install records both the reviewed backend-source fingerprint
 # and installed executable hash. The release path writes the same records only
@@ -414,6 +434,13 @@ printf '%s\n' '{"mock":"legacy-credential"}' \
 XDG_CACHE_HOME="$runtime_cache" \
 XDG_STATE_HOME="$runtime_state" \
   "$source_root/scripts/playback-runtime.sh" credentials
+if PATH="$mock_bin:$PATH" TEST_STOP_FAILS=1 \
+    XDG_CACHE_HOME="$runtime_cache" XDG_STATE_HOME="$runtime_state" \
+    "$source_root/scripts/spotifyd-logout.sh"; then
+  echo "spotifyd-logout.sh ignored a playback service that could not stop" >&2
+  exit 1
+fi
+[[ -s $runtime_state/omarchy-spotify/oauth/credentials.json ]]
 PATH="$mock_bin:$PATH" \
 XDG_CACHE_HOME="$runtime_cache" \
 XDG_STATE_HOME="$runtime_state" \
@@ -471,7 +498,7 @@ grep -qx 'umask 077' "$source_root/scripts/spotifyd-auth.sh"
 grep -q 'remove-runtime.sh.*--purge' "$source_root/scripts/uninstall.sh"
 grep -q 'omarchy plugin remove quickshell.spotify --yes' "$source_root/scripts/uninstall.sh"
 grep -q '^## Remove it completely$' "$source_root/README.md"
-grep -q 'pkexec /usr/bin/pacman -S --needed --noconfirm spotifyd' \
+grep -q -- '--require-native' \
   "$source_root/scripts/setup-playback.sh"
 ! grep -q 'sudo' "$source_root/scripts/setup-playback.sh"
 grep -q 'exec /usr/bin/spotifyd authenticate' \
@@ -480,20 +507,16 @@ grep -q 'omarchy-spotify-backend' "$source_root/scripts/spotifyd-auth.sh"
 grep -q -- '--config-path "$config_root/omarchy-spotify/spotifyd.conf"' \
   "$source_root/scripts/spotifyd-auth.sh"
 grep -q -- '--oauth-port 8000' "$source_root/scripts/spotifyd-auth.sh"
-# OAuth identity stays immutable by default: the shipped client ID is the
-# fallback, and only a user-supplied, strictly 32-hex client ID can override
-# it — never an arbitrary string from a writable surface. The keyring and OAuth
-# redirect stay scoped to that resolved ID. The streaming-only Connect ID stays
-# internal (not in the manifest).
-grep -q 'property string clientId: "d420a117a32841c2b3474932e49fb54b"' \
-  "$source_root/AuthManager.qml"
+# The legacy OAuth component stays isolated; the app uses native login.
+grep -q 'property string clientId: ""' "$source_root/AuthManager.qml"
+! grep -q 'd420a117a32841c2b3474932e49fb54b' "$source_root/AuthManager.qml"
 grep -q 'readonly property string redirectUri: "http://127.0.0.1:"' \
   "$source_root/AuthManager.qml"
 grep -q 'resolvedClientId' "$source_root/AuthManager.qml"
 grep -q 'customClientId' "$source_root/AuthManager.qml"
 grep -qF '[0-9a-f]{32}' "$source_root/AuthManager.qml"
-grep -q '"clientId"' "$source_root/manifest.json"
-grep -q 'customClientId: settings.clientId' "$source_root/Service.qml"
+! grep -q '"clientId"' "$source_root/manifest.json"
+grep -q 'nativeSession: authManager' "$source_root/Service.qml"
 ! grep -q '"oauthPort"' "$source_root/manifest.json"
 grep -q 'window.close()' "$source_root/OAuth.js"
 grep -q 'gh attestation verify' "$source_root/scripts/build-backend.sh"
@@ -508,7 +531,7 @@ if grep -E '^[[:space:]]*uses:' \
   echo "release-backend.yml contains a mutable action reference" >&2
   exit 1
 fi
-jq -e '.version == "1.0.4"
+jq -e '.version == "1.1.0"
   and .barWidget.defaultSection == "left"
   and .barWidget.defaults.showMiniPlayer == "On"
   and (.barWidget.schema[] | select(.key == "showMiniPlayer").defaultValue) == "On"

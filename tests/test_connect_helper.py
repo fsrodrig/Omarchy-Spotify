@@ -41,22 +41,6 @@ class FakeResponse:
 
 
 class ConnectHelperTests(unittest.TestCase):
-    def test_credentials_prefer_durable_state_and_keep_cache_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as raw_root:
-            root = Path(raw_root)
-            with mock.patch.dict(os.environ, {
-                "XDG_STATE_HOME": str(root / "state"),
-                "XDG_CACHE_HOME": str(root / "cache"),
-            }):
-                paths = helper.credentials_paths()
-
-        self.assertEqual(paths, [
-            root / "state/omarchy-spotify/oauth/credentials.json",
-            root / "state/omarchy-spotify/zeroconf/credentials.json",
-            root / "cache/spotifyd/oauth/credentials.json",
-            root / "cache/spotifyd/zeroconf/credentials.json",
-        ])
-
     def test_access_token_exchange_uses_receiver_identity(self) -> None:
         captured: list[object] = []
 
@@ -69,7 +53,7 @@ class ConnectHelperTests(unittest.TestCase):
             "id": "0123456789abcdef0123456789abcdef01234567",
             "clientId": "76642c7bcc9c466bb99a44ce206edbbe",
         }
-        with mock.patch.object(helper.urllib.request, "urlopen", side_effect=fake_urlopen):
+        with mock.patch.object(helper.spotify_http, "open", side_effect=fake_urlopen):
             result = helper.exchange_access_token(desktop_token, receiver)
 
         self.assertEqual(result, "receiver-access-token-value-1234567890")
@@ -91,7 +75,7 @@ class ConnectHelperTests(unittest.TestCase):
             return FakeResponse({"access_token": "receiver-code-value-1234567890"})
 
         desktop_token = "desktop-access-token-value-1234567890"
-        with mock.patch.object(helper.urllib.request, "urlopen", side_effect=fake_urlopen):
+        with mock.patch.object(helper.spotify_http, "open", side_effect=fake_urlopen):
             result = helper.exchange_authorization_code(desktop_token, {
                 "brand": "Sonos",
                 "clientId": "ignored-for-sonos",
@@ -108,7 +92,7 @@ class ConnectHelperTests(unittest.TestCase):
         self.assertEqual(captured[1], 10)
 
     def test_invalid_exchange_token_is_rejected_before_network(self) -> None:
-        with mock.patch.object(helper.urllib.request, "urlopen") as urlopen:
+        with mock.patch.object(helper.spotify_http, "open") as urlopen:
             with self.assertRaises(helper.ConnectError):
                 helper.exchange_authorization_code("too short", {
                     "brand": "Sonos",
@@ -116,240 +100,61 @@ class ConnectHelperTests(unittest.TestCase):
                 })
         urlopen.assert_not_called()
 
-    def test_authorization_code_receiver_uses_unencrypted_blob(self) -> None:
-        receiver = {
-            "id": "4c1e461f8fe6be10d41c504f6e5121a5275d1d6d",
-            "address": "192.168.1.10",
-            "port": 1400,
-            "cpath": "/zc",
-            "serviceVersion": "2.9.0",
-            "brand": "Sonos",
-            "tokenType": "authorization_code",
-            "clientId": helper.SONOS_CLIENT_ID,
-        }
-        posted: dict[str, str] = {}
 
-        def fake_request_json(
-            _address: str,
-            _port: int,
-            _path: str,
-            method: str = "GET",
-            fields: dict[str, str] | None = None,
-        ) -> dict[str, object]:
-            if method == "GET":
-                return {
-                    "status": 101,
-                    "deviceID": receiver["id"],
-                    "tokenType": "authorization_code",
+    def test_activation_posts_only_the_receiver_credential(self) -> None:
+        account_token = "desktop-access-token-value-1234567890"
+        receiver_credential = "receiver-credential-value-1234567890"
+        for token_type, exchange_name in [
+            ("accesstoken", "exchange_access_token"),
+            ("authorization_code", "exchange_authorization_code"),
+        ]:
+            with self.subTest(token_type=token_type):
+                receiver = {
+                    "id": "0123456789abcdef0123456789abcdef01234567",
+                    "address": "192.168.1.20",
+                    "port": 5389,
+                    "cpath": "/zc",
+                    "serviceVersion": "1.0",
+                    "tokenType": token_type,
                 }
-            posted.update(fields or {})
-            return {"status": 101}
+                with mock.patch.object(helper, "find_receiver", return_value=receiver), \
+                        mock.patch.object(helper, exchange_name, return_value=receiver_credential) as exchange, \
+                        mock.patch.object(helper, "request_json", return_value={"status": 101}) as request:
+                    result = helper.activate_receiver(receiver["id"], account_token, "canonical-user")
 
-        with mock.patch.object(helper, "discover_receivers", return_value=[receiver]), \
-                mock.patch.object(
-                    helper, "load_credentials",
-                    return_value=("canonical-user", 1, b"stored-credential"),
-                ), \
-                mock.patch.object(
-                    helper, "exchange_authorization_code",
-                    return_value="receiver-code-value-1234567890",
-                ) as exchange, \
-                mock.patch.object(helper, "request_json", side_effect=fake_request_json):
-            result = helper.activate_receiver(receiver["id"], "desktop-token")
+                self.assertEqual(result, {"id": receiver["id"], "status": "activated"})
+                exchange.assert_called_once_with(account_token, receiver)
+                request.assert_called_once()
+                fields = request.call_args.args[-1]
+                self.assertEqual(fields["blob"], receiver_credential)
+                self.assertEqual(fields["tokenType"], token_type)
+                self.assertEqual(fields["loginId"], "canonical-user")
+                self.assertNotIn(account_token, json.dumps(fields))
 
-        self.assertEqual(result, {"id": receiver["id"], "status": "activated"})
-        exchange.assert_called_once_with("desktop-token", receiver)
-        self.assertEqual(posted["tokenType"], "authorization_code")
-        self.assertEqual(posted["clientKey"], "")
-        self.assertEqual(posted["blob"], "receiver-code-value-1234567890")
-        self.assertEqual(posted["loginId"], "canonical-user")
-        self.assertEqual(posted["userName"], "canonical-user")
+    def test_activation_stops_before_post_on_exchange_failure_or_legacy_receiver(self) -> None:
+        account_token = "desktop-access-token-value-1234567890"
+        device_id = "0123456789abcdef0123456789abcdef01234567"
+        for token_type in ("accesstoken", "default"):
+            with self.subTest(token_type=token_type):
+                receiver = {"id": device_id, "tokenType": token_type}
+                with mock.patch.object(helper, "find_receiver", return_value=receiver), \
+                        mock.patch.object(helper, "exchange_access_token",
+                                          side_effect=helper.ConnectError("exchange failed")), \
+                        mock.patch.object(helper, "request_json") as request:
+                    with self.assertRaises(helper.ConnectError):
+                        helper.activate_receiver(device_id, account_token, "canonical-user")
+                request.assert_not_called()
 
-    def test_access_token_receiver_uses_streaming_token_directly(self) -> None:
+    def test_access_token_exchange_rejects_the_original_bearer(self) -> None:
+        account_token = "desktop-access-token-value-1234567890"
         receiver = {
             "id": "0123456789abcdef0123456789abcdef01234567",
-            "address": "192.168.1.20",
-            "port": 5389,
-            "cpath": "/zc",
-            "serviceVersion": "1.0",
-            "brand": "JBL",
-            "tokenType": "accesstoken",
             "clientId": "76642c7bcc9c466bb99a44ce206edbbe",
         }
-        posted: dict[str, str] = {}
-
-        def fake_request_json(
-            _address: str,
-            _port: int,
-            _path: str,
-            method: str = "GET",
-            fields: dict[str, str] | None = None,
-        ) -> dict[str, object]:
-            if method == "GET":
-                return {
-                    "status": 101,
-                    "deviceID": receiver["id"],
-                    "tokenType": "accesstoken",
-                }
-            posted.update(fields or {})
-            return {"status": 101}
-
-        streaming_token = "desktop-streaming-token-value-1234567890"
-        with mock.patch.object(helper, "discover_receivers", return_value=[receiver]), \
-                mock.patch.object(
-                    helper, "load_credentials",
-                    return_value=("canonical-user", 1, b"stored-credential"),
-                ), \
-                mock.patch.object(helper, "exchange_access_token") as exchange, \
-                mock.patch.object(helper, "build_login_blob") as build_blob, \
-                mock.patch.object(helper, "request_json", side_effect=fake_request_json):
-            result = helper.activate_receiver(receiver["id"], streaming_token)
-
-        self.assertEqual(result, {"id": receiver["id"], "status": "activated"})
-        exchange.assert_not_called()
-        build_blob.assert_not_called()
-        self.assertEqual(posted["tokenType"], "accesstoken")
-        self.assertEqual(posted["clientKey"], "")
-        self.assertEqual(posted["blob"], streaming_token)
-        self.assertEqual(posted["loginId"], "canonical-user")
-        self.assertEqual(posted["userName"], "canonical-user")
-
-    def test_access_token_receiver_mints_token_after_login_failure(self) -> None:
-        receiver = {
-            "id": "0123456789abcdef0123456789abcdef01234567",
-            "address": "192.168.1.20",
-            "port": 5389,
-            "cpath": "/zc",
-            "serviceVersion": "1.0",
-            "brand": "JBL",
-            "tokenType": "accesstoken",
-            "clientId": "76642c7bcc9c466bb99a44ce206edbbe",
-        }
-        posted: list[dict[str, str]] = []
-
-        def fake_request_json(
-            _address: str,
-            _port: int,
-            _path: str,
-            method: str = "GET",
-            fields: dict[str, str] | None = None,
-        ) -> dict[str, object]:
-            if method == "GET":
-                return {
-                    "status": 101,
-                    "deviceID": receiver["id"],
-                    "tokenType": "accesstoken",
-                }
-            posted.append(dict(fields or {}))
-            if len(posted) == 1:
-                return {"status": 202, "statusString": "ERROR-LOGIN-FAILED"}
-            return {"status": 101}
-
-        streaming_token = "desktop-streaming-token-value-1234567890"
-        receiver_token = "receiver-access-token-value-1234567890"
-        with mock.patch.object(helper, "discover_receivers", return_value=[receiver]), \
-                mock.patch.object(
-                    helper, "load_credentials",
-                    return_value=("canonical-user", 1, b"stored-credential"),
-                ), \
-                mock.patch.object(
-                    helper, "exchange_access_token", return_value=receiver_token,
-                ) as exchange, \
-                mock.patch.object(helper, "build_login_blob") as build_blob, \
-                mock.patch.object(helper, "request_json", side_effect=fake_request_json), \
-                mock.patch.object(helper.time, "sleep"):
-            result = helper.activate_receiver(receiver["id"], streaming_token)
-
-        self.assertEqual(result, {"id": receiver["id"], "status": "activated"})
-        exchange.assert_called_once_with(streaming_token, receiver)
-        build_blob.assert_not_called()
-        self.assertEqual([item["blob"] for item in posted], [streaming_token, receiver_token])
-        self.assertEqual(posted[1]["tokenType"], "accesstoken")
-
-    def test_access_token_receiver_falls_back_when_device_auth_fails(self) -> None:
-        receiver = {
-            "id": "0123456789abcdef0123456789abcdef01234567",
-            "address": "192.168.1.20",
-            "port": 5389,
-            "cpath": "/zc",
-            "serviceVersion": "1.0",
-            "brand": "JBL",
-            "tokenType": "accesstoken",
-            "clientId": "76642c7bcc9c466bb99a44ce206edbbe",
-            "publicKey": "QQ==",
-        }
-        posted: list[dict[str, str]] = []
-
-        def fake_request_json(
-            _address: str,
-            _port: int,
-            _path: str,
-            method: str = "GET",
-            fields: dict[str, str] | None = None,
-        ) -> dict[str, object]:
-            if method == "GET":
-                return {
-                    "status": 101,
-                    "deviceID": receiver["id"],
-                    "tokenType": "accesstoken",
-                    "publicKey": receiver["publicKey"],
-                }
-            posted.append(dict(fields or {}))
-            if len(posted) == 1:
-                return {"status": 202, "statusString": "ERROR-LOGIN-FAILED"}
-            return {"status": 101}
-
-        streaming_token = "desktop-streaming-token-value-1234567890"
-        with mock.patch.object(helper, "discover_receivers", return_value=[receiver]), \
-                mock.patch.object(
-                    helper, "load_credentials",
-                    return_value=("canonical-user", 1, b"stored-credential"),
-                ), \
-                mock.patch.object(
-                    helper, "exchange_access_token",
-                    side_effect=helper.ConnectError("invalid response"),
-                ) as exchange, \
-                mock.patch.object(
-                    helper, "build_login_blob",
-                    return_value=("encrypted-blob", "client-key"),
-                ) as build_blob, \
-                mock.patch.object(helper, "request_json", side_effect=fake_request_json), \
-                mock.patch.object(helper.time, "sleep"):
-            result = helper.activate_receiver(receiver["id"], streaming_token)
-
-        self.assertEqual(result, {"id": receiver["id"], "status": "activated"})
-        exchange.assert_called_once_with(streaming_token, receiver)
-        build_blob.assert_called_once()
-        self.assertEqual(posted[0]["blob"], streaming_token)
-        self.assertEqual(posted[1]["tokenType"], "default")
-        self.assertEqual(posted[1]["blob"], "encrypted-blob")
-        self.assertEqual(posted[1]["clientKey"], "client-key")
-
-    def test_access_token_receiver_rejects_missing_streaming_token(self) -> None:
-        receiver = {
-            "id": "0123456789abcdef0123456789abcdef01234567",
-            "address": "192.168.1.20",
-            "port": 5389,
-            "cpath": "/zc",
-            "serviceVersion": "1.0",
-            "tokenType": "accesstoken",
-            "clientId": "76642c7bcc9c466bb99a44ce206edbbe",
-        }
-
-        with mock.patch.object(helper, "discover_receivers", return_value=[receiver]), \
-                mock.patch.object(
-                    helper, "load_credentials",
-                    return_value=("canonical-user", 1, b"stored-credential"),
-                ), \
-                mock.patch.object(helper, "request_json", return_value={
-                    "status": 101,
-                    "deviceID": receiver["id"],
-                    "tokenType": "accesstoken",
-                }) as request:
+        with mock.patch.object(helper.spotify_http, "open",
+                               return_value=FakeResponse({"accessToken": account_token})):
             with self.assertRaises(helper.ConnectError):
-                helper.activate_receiver(receiver["id"], "")
-
-        self.assertEqual(request.call_count, 1)
+                helper.exchange_access_token(account_token, receiver)
 
     def test_sonos_local_volume_control_uses_rendering_service(self) -> None:
         receiver = {
@@ -358,7 +163,7 @@ class ConnectHelperTests(unittest.TestCase):
             "port": 1400,
             "brand": "Sonos",
         }
-        with mock.patch.object(helper, "discover_receivers", return_value=[receiver]), \
+        with mock.patch.object(helper, "read_cached_receiver", return_value=receiver), \
                 mock.patch.object(helper, "request_sonos_soap") as soap:
             result = helper.control_receiver(receiver["id"], "volume", "37")
 
@@ -425,7 +230,7 @@ class ConnectHelperTests(unittest.TestCase):
             "port": 1400,
             "brand": "Sonos",
         }
-        with mock.patch.object(helper, "discover_receivers", return_value=[receiver]), \
+        with mock.patch.object(helper, "read_cached_receiver", return_value=receiver), \
                 mock.patch.object(helper, "request_sonos_soap") as soap:
             helper.control_receiver(receiver["id"], "seek", "3723")
 
@@ -433,20 +238,6 @@ class ConnectHelperTests(unittest.TestCase):
             soap.call_args.args[4],
             {"InstanceID": "0", "Unit": "REL_TIME", "Target": "01:02:03"},
         )
-
-    def test_receiver_request_retries_transient_sleep(self) -> None:
-        with mock.patch.object(
-            helper,
-            "request_json",
-            side_effect=[helper.ConnectError("receiver did not respond"), {"status": 101}],
-        ) as request, mock.patch.object(helper.time, "sleep") as sleep:
-            result = helper.request_json_with_retry(
-                "192.168.1.10", 1400, "/zc", attempts=3
-            )
-
-        self.assertEqual(result, {"status": 101})
-        self.assertEqual(request.call_count, 2)
-        sleep.assert_called_once_with(0.4)
 
     def test_browse_spotify_connect_keeps_stdout_when_avahi_times_out(self) -> None:
         dump = '=;wlp0s20f3;IPv4;office;_spotify-connect._tcp;local;host.local;192.168.1.10;1400;""\n'
@@ -463,8 +254,7 @@ class ConnectHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             executable = Path(directory) / "avahi-browse"
             executable.write_text(
-                "#!/usr/bin/env python3\nimport time\n"
-                "print('resolved receiver', flush=True)\ntime.sleep(2)\n"
+                "#!/bin/sh\nprintf 'resolved receiver\\n'\nexec sleep 2\n"
             )
             executable.chmod(0o755)
             with mock.patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}), \
@@ -496,7 +286,6 @@ class ConnectHelperTests(unittest.TestCase):
             "modelDisplayName": "Bookshelf",
             "tokenType": "authorization_code",
             "clientID": "9b377073ea334637b1406f329ce005de",
-            "publicKey": "abc",
         }
         with mock.patch.object(helper, "browse_spotify_connect", return_value=dump), \
                 mock.patch.object(helper, "request_json", return_value=info) as request:
